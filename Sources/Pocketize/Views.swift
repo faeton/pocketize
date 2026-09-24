@@ -25,6 +25,7 @@ enum Fmt {
 struct ContentView: View {
     @ObservedObject var queue: EncodeQueue
     let chooseFiles: () -> Void
+    let addFiles: ([URL]) -> Bool
     @State private var dropTargeted = false
 
     var body: some View {
@@ -69,7 +70,7 @@ struct ContentView: View {
         .frame(minWidth: 480, minHeight: 360)
         .animation(.smooth(duration: 0.25), value: queue.showLog)
         .dropDestination(for: URL.self) { urls, _ in
-            queue.add(urls) > 0
+            addFiles(urls)
         } isTargeted: { dropTargeted = $0 }
     }
 }
@@ -183,6 +184,7 @@ struct HeaderView: View {
         case .idle, .running: ("iphone.gen3", .accentColor)
         case .finished:
             if queue.wasCancelled { ("xmark", .gray) }
+            else if queue.blockedCount > 0 { ("hourglass", .orange) }
             else if queue.failureCount > 0 { ("exclamationmark.triangle.fill", .orange) }
             else { ("checkmark", .green) }
         }
@@ -193,6 +195,7 @@ struct HeaderView: View {
         case .idle, .running: "Optimizing for iPhone"
         case .finished:
             if queue.wasCancelled { "Cancelled" }
+            else if queue.blockedCount > 0 { "Waiting for ffmpeg" }
             else if queue.failureCount > 0 { "Finished with Errors" }
             else { "All Done" }
         }
@@ -218,6 +221,7 @@ struct HeaderView: View {
         if !done.isEmpty { parts.append("\(done.count) converted") }
         if skipped > 0 { parts.append("\(skipped) skipped") }
         if queue.failureCount > 0 { parts.append("\(queue.failureCount) failed") }
+        if queue.blockedCount > 0 { parts.append("\(queue.blockedCount) waiting for ffmpeg") }
         let srcBytes = done.reduce(0) { $0 + $1.srcBytes }
         let outBytes = done.reduce(0) { $0 + $1.outBytes }
         if srcBytes > 0 { parts.append("\(Fmt.bytes(srcBytes)) → \(Fmt.bytes(outBytes))") }
@@ -305,7 +309,7 @@ struct JobRow: View {
                     .foregroundStyle(job.state == .cancelled ? .secondary : .primary)
 
                 if job.state == .working {
-                    if job.kind == .video {
+                    if job.hasDeterminateProgress {
                         ProgressView(value: job.progress)
                             .progressViewStyle(.linear)
                             .controlSize(.small)
@@ -379,6 +383,9 @@ struct JobRow: View {
             return parts.joined(separator: " · ")
         case .working:
             guard job.kind == .video else { return "Converting to HEIC…" }
+            guard job.hasDeterminateProgress else {
+                return job.speed > 0 ? String(format: "Encoding · %.1f×", job.speed) : "Encoding…"
+            }
             var parts = ["\(Int(job.progress * 100))%"]
             if job.speed > 0 {
                 parts.append(String(format: "%.1f×", job.speed))

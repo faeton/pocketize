@@ -148,8 +148,24 @@ struct EncodeSettings: Equatable {
     }
 
     /// True for files this app produced, so re-running on a folder doesn't re-encode outputs.
+    /// Tagged files always count; the name check catches outputs from older versions.
     func isOutput(_ url: URL) -> Bool {
-        MediaKind.allCases.map(\.outputExtension).contains(url.pathExtension.lowercased())
-            && url.deletingPathExtension().lastPathComponent.hasSuffix(suffix)
+        if Provenance.read(url) != nil { return true }
+        guard MediaKind.allCases.map(\.outputExtension).contains(url.pathExtension.lowercased()) else { return false }
+        let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+        let suffix = suffix.lowercased()
+        // Also matches the "-2", "-3"… names used to avoid collisions.
+        return stem.hasSuffix(suffix) || stem.range(of: suffix + "-", options: .backwards).map {
+            stem[$0.upperBound...].allSatisfy(\.isNumber)
+        } ?? false
+    }
+
+    /// Identifies the settings that affect a given output, stored in its provenance
+    /// so changing them re-encodes instead of reusing a stale copy.
+    func fingerprint(for kind: MediaKind) -> String {
+        switch kind {
+        case .video: "video/1/\(resolution.rawValue)/\(codec.rawValue)/\(quality.rawValue)/hw=\(hardware)"
+        case .photo: "photo/1/\(photoSize.rawValue)/\(quality.rawValue)"
+        }
     }
 }

@@ -22,51 +22,51 @@ enum PhotoEncoder {
               CGImageSourceGetCount(source) > 0
         else { throw Failure("Couldn't open image") }
 
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+        // Multi-image HEIF files can mark any image as the primary one.
+        let index = CGImageSourceGetPrimaryImageIndex(source)
+        let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] ?? [:]
         let width = props[kCGImagePropertyPixelWidth] as? Int ?? 0
         let height = props[kCGImagePropertyPixelHeight] as? Int ?? 0
         let longEdge = max(width, height)
         guard longEdge > 0 else { throw Failure("Couldn't read image size") }
         let target = min(settings.photoSize.maxEdge ?? longEdge, longEdge)
 
-        // Decoding via the thumbnail API scales during decode (cheap even for 50 MP RAW)
-        // and applies the EXIF orientation, so the output is stored upright.
+        // Decoding via the thumbnail API scales while decoding (RAW included) and
+        // applies the EXIF orientation, so the output is stored upright.
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: target,
             kCGImageSourceShouldCacheImmediately: true
         ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else {
             throw Failure("Couldn't decode image")
         }
 
         guard let dest = CGImageDestinationCreateWithURL(out as CFURL, UTType.heic.identifier as CFString, 1, nil) else {
             throw Failure("HEIC encoding isn't available")
         }
-        CGImageDestinationAddImage(dest, image, metadata(from: props, image: image, quality: quality(settings.quality)) as CFDictionary)
+        let destOptions = [kCGImageDestinationLossyCompressionQuality: quality(settings.quality)] as CFDictionary
+        if let metadata = metadata(from: source, index: index, image: image) {
+            CGImageDestinationAddImageAndMetadata(dest, image, metadata, destOptions)
+        } else {
+            CGImageDestinationAddImage(dest, image, destOptions)
+        }
         guard CGImageDestinationFinalize(dest) else { throw Failure("Couldn't write HEIC") }
     }
 
-    /// Source metadata minus anything that no longer matches the re-rendered pixels.
-    private static func metadata(from props: [CFString: Any], image: CGImage, quality: Double) -> [CFString: Any] {
-        var meta: [CFString: Any] = [:]
-        for key in [kCGImagePropertyExifDictionary, kCGImagePropertyGPSDictionary, kCGImagePropertyIPTCDictionary,
-                    kCGImagePropertyTIFFDictionary, kCGImagePropertyExifAuxDictionary] {
-            if let dict = props[key] { meta[key] = dict }
+    /// All source metadata (EXIF, GPS, IPTC, XMP, …), corrected for the re-rendered pixels.
+    private static func metadata(from source: CGImageSource, index: Int, image: CGImage) -> CGImageMetadata? {
+        guard let original = CGImageSourceCopyMetadataAtIndex(source, index, nil),
+              let meta = CGImageMetadataCreateMutableCopy(original)
+        else { return nil }
+        let set = { (dictionary: CFString, key: CFString, value: Any) in
+            _ = CGImageMetadataSetValueMatchingImageProperty(meta, dictionary, key, value as CFTypeRef)
         }
         // Pixels were rotated upright during decode.
-        meta[kCGImagePropertyOrientation] = 1
-        if var tiff = meta[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
-            tiff[kCGImagePropertyTIFFOrientation] = 1
-            meta[kCGImagePropertyTIFFDictionary] = tiff
-        }
-        if var exif = meta[kCGImagePropertyExifDictionary] as? [CFString: Any] {
-            exif[kCGImagePropertyExifPixelXDimension] = image.width
-            exif[kCGImagePropertyExifPixelYDimension] = image.height
-            meta[kCGImagePropertyExifDictionary] = exif
-        }
-        meta[kCGImageDestinationLossyCompressionQuality] = quality
+        set(kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFOrientation, 1)
+        set(kCGImagePropertyExifDictionary, kCGImagePropertyExifPixelXDimension, image.width)
+        set(kCGImagePropertyExifDictionary, kCGImagePropertyExifPixelYDimension, image.height)
         return meta
     }
 }

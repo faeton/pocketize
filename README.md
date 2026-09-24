@@ -26,7 +26,7 @@ Everything lands in a `+iphone` folder next to the originals, ready to AirDrop, 
 - **Keeps what matters:** capture date and container metadata, **EXIF and GPS**, orientation, **Finder tags**, and the original's **file dates**, so copies sort and import into Photos in shooting order.
 - **Built into Finder:** a Quick Action in the right-click menu, plus Open With, Dock-icon drops and `open -a`.
 - **A proper Mac app:** a live queue with per-file progress, speed and time left. You can add files while it works, and cancel, retry or reveal each file in Finder.
-- **Safe by design:** results are written to a hidden `.partial` file and renamed into place only when complete, and existing good copies are skipped on re-runs.
+- **Never overwrites your files:** every output is tagged with the original it came from, and only tagged outputs are ever reused or replaced. A name clash gets a new name (`…_iphone-2.mp4`) instead. Results appear only once complete, and re-runs skip copies that are already up to date.
 - **Fast:** optional Apple VideoToolbox hardware encoding. RAW files are decoded straight to the target size.
 
 ## Install
@@ -37,6 +37,8 @@ Everything lands in a `+iphone` folder next to the originals, ready to AirDrop, 
    ```
 2. **Download** the latest `Pocketize-x.y.z.zip` from [Releases](https://github.com/faeton/pocketize/releases), unzip it, and drag **Pocketize.app** into Applications.
 3. **Open it once** and click **Install** on the "Add to Finder" banner.
+   If **Quick Actions › Optimize for iPhone** doesn't appear in Finder, turn it on in
+   **System Settings › General › Login Items & Extensions › Finder**.
 
 Requires macOS 14 Sonoma or later, on Apple silicon or Intel.
 
@@ -140,13 +142,18 @@ Under the hood, *Balanced* is x264 CRF 20 / x265 CRF 24 / HEIC quality 0.8.
 ## How it works
 
 - **Video:** `ffmpeg` (found in Homebrew, MacPorts, Nix or `$PATH`, because Finder-launched apps get a minimal `PATH`).
-  The app reads live progress from ffmpeg's `-progress` stream, maps the first video and audio streams, scales with
-  `min(iw, box)` so nothing is upscaled, and uses `+faststart` so files stream and preview instantly.
+  The app reads live progress from ffmpeg's `-progress` stream, maps the first real video stream (cover art is skipped)
+  and the first audio stream (downmixed to stereo), and respects rotation from both display-matrix side data and older
+  `rotate` tags. It scales with `min(iw, box)` so nothing is upscaled, and uses `+faststart` so files stream and preview instantly.
 - **Photos:** ImageIO. `CGImageSourceCreateThumbnailAtIndex` decodes, including RAW, straight to the target size
-  with orientation applied, and the EXIF, GPS, IPTC and TIFF dictionaries are copied into the HEIC.
-- **Safety:** each output goes to a hidden `.partial` file first and is atomically moved into place.
-  On cancel, quit, `SIGTERM` or failure, the partial file is removed and ffmpeg is stopped.
-  An existing copy is reused only if it's non-empty and still has its audio.
+  with orientation applied. All metadata (EXIF, GPS, IPTC, XMP) is copied into the HEIC, with orientation and
+  pixel dimensions updated. Multi-image HEIF files use their primary image.
+- **Safety:**
+  - **Provenance:** every output carries an extended attribute (`io.github.faeton.pocketize.source`) recording its original, that file's size and date, and the settings used.
+  - **Reuse and replacement:** an existing file is reused only if the tag matches, and replaced only if it's Pocketize's own output of the same original (settings or the original changed).
+  - **Everything else is never touched:** your files, symlinks, and outputs of other originals, such as `IMG_1.CR3` next to `IMG_1.JPG`. The new copy gets the next free name instead.
+  - **Temp files:** encodes go to a randomly named hidden `.partial` file, and ffmpeg is told never to overwrite. The finished file is moved into place only after a final ownership check.
+  - **Stopping:** cancel, quit or `SIGTERM` stops ffmpeg and removes the temp file. A photo mid-conversion finishes first, because ImageIO can't be interrupted.
 - **Log:** `~/Library/Logs/Pocketize.log` (**Help › Open Log File**).
 
 Code map: `EncodeQueue.swift` (queue and state machine), `FFmpeg.swift` (probe, arguments, the running

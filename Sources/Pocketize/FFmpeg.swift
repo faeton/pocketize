@@ -1,8 +1,11 @@
 import Foundation
 
 struct VideoInfo {
+    /// Absolute index of the stream to encode (skips cover art / thumbnails).
+    let videoStream: Int
     let displayWidth: Int
     let displayHeight: Int
+    /// Seconds; 0 when neither the container nor the stream reports a length.
     let duration: Double
     let hasAudio: Bool
 }
@@ -34,25 +37,45 @@ struct FFmpegTools {
     func probe(_ url: URL) -> VideoInfo? {
         let data = Self.run(ffprobe, [
             "-v", "error",
-            "-show_entries", "stream=codec_type,width,height:stream_side_data=rotation:format=duration",
+            "-show_entries",
+            "stream=index,codec_type,width,height,duration:stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation:format=duration",
             "-of", "json",
             url.path
         ])
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let streams = json["streams"] as? [[String: Any]],
-              let video = streams.first(where: { $0["codec_type"] as? String == "video" }),
+              let streams = json["streams"] as? [[String: Any]]
+        else { return nil }
+
+        // The first real video track: cover art and thumbnails are "attached pictures".
+        let isVideo = { (s: [String: Any]) -> Bool in
+            let disposition = s["disposition"] as? [String: Any]
+            return s["codec_type"] as? String == "video"
+                && (disposition?["attached_pic"] as? Int ?? 0) == 0
+                && (s["width"] as? Int ?? 0) > 0
+                && (s["height"] as? Int ?? 0) > 0
+        }
+        guard let video = streams.first(where: isVideo),
+              let index = video["index"] as? Int,
               let width = video["width"] as? Int,
               let height = video["height"] as? Int
         else { return nil }
 
+        // Rotation lives in display-matrix side data, or in an older "rotate" tag
+        // (common on Android and action cams). Side data wins when both exist.
         let sideData = video["side_data_list"] as? [[String: Any]] ?? []
-        let rotation = sideData.compactMap { ($0["rotation"] as? NSNumber)?.intValue }.first ?? 0
+        let tags = video["tags"] as? [String: Any]
+        let rotation = sideData.compactMap { ($0["rotation"] as? NSNumber)?.intValue }.first
+            ?? (tags?["rotate"] as? String).flatMap(Int.init)
+            ?? 0
         let rotated = abs(rotation) % 180 == 90
 
         let format = json["format"] as? [String: Any]
-        let duration = (format?["duration"] as? String).flatMap(Double.init) ?? 0
+        let duration = [format?["duration"], video["duration"]]
+            .compactMap { ($0 as? String).flatMap(Double.init) }
+            .first { $0 > 0 } ?? 0
 
         return VideoInfo(
+            videoStream: index,
             displayWidth: rotated ? height : width,
             displayHeight: rotated ? width : height,
             duration: duration,
@@ -83,24 +106,36 @@ struct FFmpegTools {
             + ":force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p"
 
         var args = [
-            "-y", "-hide_banner", "-nostats", "-loglevel", "error",
+            // -n: never overwrite; the temp path is fresh, so anything there isn't ours.
+            "-n", "-hide_banner", "-nostats", "-loglevel", "error",
             "-i", src.path,
-            "-map", "0:v:0",
+            "-map", "0:\(info.videoStream)",
             "-map", "0:a:0?",
             "-vf", scale
         ]
         args += videoCodecArguments(settings)
         args += [
+            // Stereo: surround AAC can play silent on iPhone.
             "-c:a", "aac",
             "-b:a", "192k",
+            "-ac", "2",
             "-movflags", "+faststart",
             "-map_metadata", "0",
+            // ffmpeg already rotated the pixels upright; don't let a copied tag rotate them again.
+            "-metadata:s:v:0", "rotate=0",
             "-progress", "pipe:1",
             "-f", "mp4",
             out.path
         ]
         return args
     }
+
+    /// VideoToolbox's constant-quality mode (-q:v) only exists on Apple silicon.
+    static let isAppleSilicon: Bool = {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        return sysctlbyname("hw.optional.arm64", &value, &size, nil, 0) == 0 && value == 1
+    }()
 
     private static func videoCodecArguments(_ s: EncodeSettings) -> [String] {
         switch (s.codec, s.hardware) {
@@ -112,16 +147,28 @@ struct FFmpegTools {
             return ["-c:v", "libx265", "-preset", "medium", "-crf", "\(crf)",
                     "-tag:v", "hvc1", "-x265-params", "log-level=error"]
         case (.h264, true):
-            let q = [Quality.high: 75, .balanced: 65, .small: 55][s.quality]!
-            return ["-c:v", "h264_videotoolbox", "-q:v", "\(q)", "-profile:v", "high"]
+            return ["-c:v", "h264_videotoolbox"] + hardwareRate(s) + ["-profile:v", "high"]
         case (.hevc, true):
-            let q = [Quality.high: 75, .balanced: 65, .small: 55][s.quality]!
-            return ["-c:v", "hevc_videotoolbox", "-q:v", "\(q)", "-tag:v", "hvc1"]
+            return ["-c:v", "hevc_videotoolbox"] + hardwareRate(s) + ["-tag:v", "hvc1"]
         }
     }
 
-    /// Runs a short-lived tool and returns its stdout.
-    static func run(_ executable: URL, _ arguments: [String]) -> Data {
+    private static func hardwareRate(_ s: EncodeSettings) -> [String] {
+        if isAppleSilicon {
+            let q = [Quality.high: 75, .balanced: 65, .small: 55][s.quality]!
+            return ["-q:v", "\(q)"]
+        }
+        // Intel: bitrate targets, in Mbit/s for 1080p H.264, scaled by resolution and codec.
+        let base = [Quality.high: 10.0, .balanced: 8.0, .small: 5.0][s.quality]!
+        let scale = [Resolution.hd720: 0.5, .hd1080: 1.0, .uhd4k: 3.0][s.resolution]!
+        let codec = s.codec == .hevc ? 0.6 : 1.0
+        let kbps = Int(base * scale * codec * 1000)
+        return ["-b:v", "\(kbps)k", "-maxrate", "\(kbps * 3 / 2)k", "-bufsize", "\(kbps * 2)k"]
+    }
+
+    /// Runs a short-lived tool and returns its stdout; gives up after `timeout`
+    /// seconds (e.g. a probe stuck on an unreachable network volume).
+    static func run(_ executable: URL, _ arguments: [String], timeout: TimeInterval = 30) -> Data {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -133,9 +180,14 @@ struct FFmpegTools {
         } catch {
             return Data()
         }
+        ChildProcesses.shared.add(process)
+        defer { ChildProcesses.shared.remove(process) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak process] in
+            if let process, process.isRunning { process.terminate() }
+        }
         let data = stdout.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        return data
+        return process.terminationStatus == 0 ? data : Data()
     }
 }
 
@@ -167,7 +219,10 @@ final class EncodeProcess {
         let parser = ProgressParser(duration: duration)
         stdout.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil // EOF; otherwise this fires in a tight loop
+                return
+            }
             for (fraction, speed) in parser.feed(data) {
                 DispatchQueue.main.async { onProgress(fraction, speed) }
             }
@@ -175,7 +230,11 @@ final class EncodeProcess {
         // Drain stderr continuously so a chatty failure can't fill the pipe and stall ffmpeg.
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard let self, !data.isEmpty else { return }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let self else { return }
             self.lock.withLock {
                 self.stderrTail.append(data)
                 if self.stderrTail.count > 16_384 {
@@ -188,10 +247,15 @@ final class EncodeProcess {
             process.terminationHandler = { [weak self] process in
                 stdout.fileHandleForReading.readabilityHandler = nil
                 stderr.fileHandleForReading.readabilityHandler = nil
+                ChildProcesses.shared.remove(process)
                 guard let self else {
                     continuation.resume(returning: .cancelled)
                     return
                 }
+                // The process has exited, so this reads whatever stderr is left up to EOF,
+                // keeping a fast failure's actual error message.
+                let rest = stderr.fileHandleForReading.readDataToEndOfFile()
+                self.lock.withLock { self.stderrTail.append(rest) }
                 continuation.resume(returning: self.result(for: process))
             }
 
@@ -199,6 +263,7 @@ final class EncodeProcess {
                 try lock.withLock {
                     if cancelled { throw CancellationError() }
                     try process.run()
+                    ChildProcesses.shared.add(process)
                 }
             } catch {
                 process.terminationHandler = nil
@@ -234,11 +299,6 @@ final class EncodeProcess {
         }
     }
 
-    /// Synchronous variant for app termination, where there's no later turn to clean up in.
-    func cancelAndWait() {
-        cancel()
-        if process.isRunning { process.waitUntilExit() }
-    }
 }
 
 /// Parses ffmpeg `-progress` key=value output. Fed serially from one pipe callback.

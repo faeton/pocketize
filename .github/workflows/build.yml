@@ -50,6 +50,15 @@ jobs:
           NOTARY_KEY="$RUNNER_TEMP/AuthKey.p8" scripts/notarize.sh
           rm "$RUNNER_TEMP/AuthKey.p8"
 
+      # Never publish a release that would trip Gatekeeper.
+      - name: Require notarization for releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          xcrun stapler validate build/Pocketize.app || {
+            echo "::error::Release builds must be Developer ID signed and notarized. Add the signing secrets (docs/RELEASING.md) or release locally with make release."
+            exit 1
+          }
+
       - name: Zip (unnotarized)
         if: hashFiles('build/Pocketize-*.zip') == ''
         run: ditto -c -k --keepParent build/Pocketize.app "build/Pocketize-$(cat VERSION).zip"

@@ -45,6 +45,7 @@
       <array>
         <string>public.movie</string>
         <string>public.image</string>
+        <string>public.folder</string>
       </array>
     </dict>
   </array>
