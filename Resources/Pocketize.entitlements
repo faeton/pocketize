@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Hardened runtime with no exceptions. Pocketize isn't sandboxed: it reads and
+  writes next to the user's files and launches the user's own ffmpeg, which a
+  sandboxed app can't do without per-folder permission prompts.
+-->
+<dict/>
+</plist>

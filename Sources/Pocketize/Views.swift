@@ -77,8 +77,38 @@ struct ContentView: View {
 struct DropZoneView: View {
     let targeted: Bool
     let chooseFiles: () -> Void
+    @ObservedObject private var quickAction = QuickAction.shared
 
     var body: some View {
+        VStack(spacing: 0) {
+            dropArea
+            if !quickAction.isInstalled, quickAction.isAvailable {
+                quickActionBanner
+                    .padding([.horizontal, .bottom], 20)
+            }
+        }
+        .onAppear { quickAction.refresh() }
+    }
+
+    private var quickActionBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "cursorarrow.click.2")
+                .font(.title2)
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Add to Finder").font(.headline)
+                Text("Right-click any video or photo › Quick Actions › Optimize for iPhone")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Install") { quickAction.installInteractively() }
+        }
+        .padding(14)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var dropArea: some View {
         VStack(spacing: 14) {
             Image(systemName: "square.and.arrow.down.on.square")
                 .font(.system(size: 44, weight: .light))

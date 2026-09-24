@@ -20,7 +20,8 @@
 				<key>ActionParameters</key>
 				<dict>
 					<key>COMMAND_STRING</key>
-					<string>open -b io.github.faeton.pocketize "$@"</string>
+					<string># Hand the selection to Pocketize (installed anywhere; found by bundle id).
+open -b io.github.faeton.pocketize "$@" || osascript -e 'display alert "Pocketize isn’t installed" message "Download it from github.com/faeton/pocketize, move it to Applications and try again."'</string>
 					<key>CheckedForUserDefaultShell</key>
 					<true/>
 					<key>inputMethod</key>

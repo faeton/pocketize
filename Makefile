@@ -2,7 +2,7 @@ APP        := build/Pocketize.app
 INSTALL_DIR ?= $(HOME)/Applications
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
-.PHONY: app universal install uninstall run zip icon clean quick-action
+.PHONY: app universal install uninstall run zip release icon clean quick-action
 
 app:
 	scripts/build-app.sh
@@ -27,6 +27,13 @@ run: app
 
 zip: universal
 	cd build && ditto -c -k --keepParent Pocketize.app Pocketize-$$(cat ../VERSION).zip
+
+# Signed + notarized + stapled universal build, e.g.
+#   make release SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" NOTARY_PROFILE=pocketize
+release:
+	@test -n "$(SIGN_IDENTITY)" || (echo "Set SIGN_IDENTITY to your Developer ID Application identity" && exit 1)
+	SIGN_IDENTITY="$(SIGN_IDENTITY)" scripts/build-app.sh --universal
+	NOTARY_PROFILE="$(NOTARY_PROFILE)" scripts/notarize.sh
 
 icon:
 	swift scripts/make-icon.swift Resources/AppIcon.png

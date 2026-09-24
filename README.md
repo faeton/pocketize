@@ -5,88 +5,164 @@
 <h1 align="center">Pocketize</h1>
 
 <p align="center">
-  Right-click videos and photos in Finder → get small, iPhone-friendly copies.<br>
-  Camera footage and RAW photos in, AirDrop-sized MP4 and HEIC out. Originals are never touched.
+  <b>Right-click → Optimize for iPhone.</b><br>
+  Turns camera footage and RAW photos into small, AirDrop-friendly MP4 and HEIC copies.<br>
+  Your originals are never touched.
 </p>
 
 <p align="center">
-  <img src="docs/screenshot-progress.png" width="520" alt="Pocketize converting a batch of GoPro clips">
+  <img src="docs/screenshot-progress.png" width="560" alt="Pocketize converting a batch of GoPro clips">
 </p>
 
-## What it does
+---
 
-| In | Out | Typical saving |
-|---|---|---|
-| GoPro / camera / screen-recording video (MP4, MOV, MKV, AVI, MTS…) | H.264 or HEVC `.mp4`, 1080p by default | 70–90% |
-| JPEG, PNG, TIFF, HEIC, WebP | HEIC, 4032 px by default | 80–90% |
-| Camera RAW (CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2…) | HEIC, developed with macOS's RAW engine | 90%+ |
+A 150 MB GoPro clip becomes about 50 MB. A 6 MB camera JPEG becomes 850 KB. An 11 MB Nikon RAW becomes a 900 KB HEIC.
+Everything lands in a `+iphone` folder next to the originals, ready to AirDrop, message or import into Photos.
 
-Copies land in a `+iphone` subfolder next to the originals (configurable) and keep:
+## Features
 
-- **audio** (AAC) and container metadata, including the capture date
-- **EXIF / GPS** for photos, with orientation baked in
-- the original's **Finder tags** and **file dates**, so copies sort and import into Photos in shooting order
-
-Videos are scaled to fit, never upscaled, and rotation from phones and action cams is respected.
-Re-running on a folder skips files that already have a good copy.
+- **Videos → MP4** (H.264 or HEVC, 720p / 1080p / 4K) with AAC audio. Rotation is respected and small videos are never upscaled.
+- **Photos → HEIC**: JPEG, PNG, TIFF, WebP, HEIC and **camera RAW** (CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2 and more), developed with macOS's own RAW engine.
+- **Keeps what matters:** capture date and container metadata, **EXIF and GPS**, orientation, **Finder tags**, and the original's **file dates**, so copies sort and import into Photos in shooting order.
+- **Built into Finder:** a Quick Action in the right-click menu, plus Open With, Dock-icon drops and `open -a`.
+- **A proper Mac app:** a live queue with per-file progress, speed and time left. You can add files while it works, and cancel, retry or reveal each file in Finder.
+- **Safe by design:** results are written to a hidden `.partial` file and renamed into place only when complete, and existing good copies are skipped on re-runs.
+- **Fast:** optional Apple VideoToolbox hardware encoding. RAW files are decoded straight to the target size.
 
 ## Install
 
-1. Install ffmpeg (needed for video only):
+1. **Install ffmpeg** (only needed for videos):
    ```sh
    brew install ffmpeg
    ```
-2. Download `Pocketize-x.y.z.zip` from [Releases](../../releases), unzip, and move **Pocketize.app** to Applications.
-3. The app isn't notarized yet, so the first time, right-click it → **Open** (or run `xattr -dr com.apple.quarantine /Applications/Pocketize.app`).
+2. **Download** the latest `Pocketize-x.y.z.zip` from [Releases](https://github.com/faeton/pocketize/releases), unzip it, and drag **Pocketize.app** into Applications.
+3. **Open it once** and click **Install** on the "Add to Finder" banner.
 
-Or build from source (needs Xcode or the Command Line Tools):
+Requires macOS 14 Sonoma or later, on Apple silicon or Intel.
+
+### Build from source
 
 ```sh
 git clone https://github.com/faeton/pocketize && cd pocketize
-make install          # builds and installs to ~/Applications
-make quick-action     # optional, see below
+make install        # builds and copies Pocketize.app to ~/Applications
 ```
 
-## Use
+Needs Xcode 15+ or the Command Line Tools. `make run` builds and launches it without installing.
 
-- **Finder:** select files or folders → right-click → **Services → Optimize for iPhone**.
-  Run `make quick-action` to also get it under **Quick Actions**, which is one level shallower.
-- **Drag** files or folders onto the window or the Dock icon.
-- **Terminal:** `open -a Pocketize ~/Movies/trip/*.MP4`
+## Using it
 
-While it's working you can add more files, cancel or retry individual items (hover a row), and
-double-click a row to reveal it in Finder. When started from Finder, the window closes by itself
-once everything succeeds.
+| From | How |
+|---|---|
+| **Finder** | Select videos, photos or folders → right-click → **Quick Actions › Optimize for iPhone** |
+| **Finder (no Quick Action)** | Right-click → **Services › Open in Pocketize** |
+| **Dock / window** | Drag files or folders onto the Pocketize icon or window |
+| **Terminal** | `open -a Pocketize ~/Movies/trip/*.MP4` |
+
+Folders are searched recursively, and Pocketize's own output folders are ignored.
+When a batch was started from Finder and everything succeeds, the window closes by itself a second later.
+If something fails, the window stays open with the log.
+
+## The Finder Quick Action
+
+Quick Actions are the best way to hook a tool into Finder. They sit directly in the right-click menu and also appear in the Preview pane, the Touch Bar and **System Settings › Keyboard › Keyboard Shortcuts › Services**, where you can give them a shortcut.
+
+### Installing it
+
+Use any of these; they all install the same workflow:
+
+- the **Install** button on Pocketize's start screen
+- **Pocketize › Install Finder Quick Action…**
+- **Settings › Finder › Quick Action**
+- `make quick-action` from a clone
+
+The workflow is copied to `~/Library/Services/Optimize for iPhone.workflow`.
+To remove it, click **Remove** in Settings (it goes to the Trash).
+
+If it doesn't show up, open **System Settings › General › Login Items & Extensions › Finder**
+(on older macOS: **Extensions › Finder**) and make sure **Optimize for iPhone** is ticked.
+
+### How it's built, and how to make your own
+
+A Quick Action is an Automator workflow saved to `~/Library/Services`. The right design is a
+**thin launcher**: the workflow does nothing except hand the selected files to the app.
+All the real work, progress UI and error handling live in the app.
+
+Pocketize's workflow ([`extras/Optimize for iPhone.workflow`](extras/Optimize%20for%20iPhone.workflow)) is exactly that:
+
+```sh
+open -b io.github.faeton.pocketize "$@" \
+  || osascript -e 'display alert "Pocketize isn't installed" …'
+```
+
+To build the same thing by hand in Automator:
+
+1. **Automator › New Document › Quick Action**.
+2. At the top, set **Workflow receives current** *files or folders* **in** *Finder*.
+   Pick an **Image** (for example "Action") so it gets an icon in the Preview pane.
+3. Add **Run Shell Script**, set **Pass input** to **as arguments**, and enter:
+   ```sh
+   open -b io.github.faeton.pocketize "$@"
+   ```
+4. Save it as **Optimize for iPhone**.
+
+Why it's built this way:
+
+- **Pass files with `open -b <bundle id>`, not a path** to a binary or script. It finds the app wherever
+  the user installed it, reuses the running instance (so a second right-click adds to the current queue
+  instead of starting a second encoder), and returns immediately, so Automator's spinning gear doesn't
+  sit in the menu bar for the whole encode.
+- **Don't do the work inside the workflow.** A long `ffmpeg` loop in *Run Shell Script* has no progress
+  UI and no cancel button, keeps Automator's gear spinning for the whole encode and, with Finder's
+  minimal `PATH`, often can't even find `ffmpeg`. That was this project's origin story: the first version was a shell script
+  whose `-map 0:v:0` quietly dropped every video's audio.
+- **Accept "files or folders"** rather than "movie files", and filter in the app. Filtering in the app
+  lets one action handle mixed selections and whole folders.
+- **Fail loudly.** If the app is missing, show an alert instead of silently doing nothing.
+
+The app also registers a classic **Service** (`NSServices` in `Info.plist`), so it works even
+without the Quick Action installed. It's named *Open in Pocketize* so it doesn't show up as a duplicate
+next to the Quick Action.
 
 ## Settings
 
-<img src="docs/screenshot-settings.png" width="380" align="right" alt="Settings window">
+| Setting | Options |
+|---|---|
+| Quality | Best / **Balanced** / Smallest |
+| Video resolution | 720p / **1080p** / 4K (bounding box, never upscales) |
+| Video codec | **H.264** (plays everywhere) / HEVC (~40% smaller) |
+| Hardware encoding | Off / On (VideoToolbox: several times faster, slightly larger files) |
+| Photo size | Full / **4032 px** / 2048 px on the long edge |
+| Output | **Subfolder** (`+iphone`) or next to the original, plus a filename suffix (`_iphone`) |
+| Quit when finished | **On**: only for Finder-started batches that fully succeeded |
 
-- **Quality:** Best / Balanced / Smallest (x264 CRF 18/20/24, x265 CRF 22/24/28, HEIC 0.9/0.8/0.65)
-- **Resolution:** 720p, 1080p or 4K bounding box
-- **Codec:** H.264 (plays everywhere) or HEVC (about 40% smaller)
-- **Hardware encoding:** Apple VideoToolbox, several times faster, slightly larger files
-- **Photo size:** full resolution, 4032 px or 2048 px on the long edge
-- **Output:** subfolder name, or next to the original; filename suffix
-- **Quit when finished**
-
-<br clear="right">
+Under the hood, *Balanced* is x264 CRF 20 / x265 CRF 24 / HEIC quality 0.8.
 
 ## How it works
 
-Pocketize is a small native SwiftUI app (macOS 14+).
+- **Video:** `ffmpeg` (found in Homebrew, MacPorts, Nix or `$PATH`, because Finder-launched apps get a minimal `PATH`).
+  The app reads live progress from ffmpeg's `-progress` stream, maps the first video and audio streams, scales with
+  `min(iw, box)` so nothing is upscaled, and uses `+faststart` so files stream and preview instantly.
+- **Photos:** ImageIO. `CGImageSourceCreateThumbnailAtIndex` decodes, including RAW, straight to the target size
+  with orientation applied, and the EXIF, GPS, IPTC and TIFF dictionaries are copied into the HEIC.
+- **Safety:** each output goes to a hidden `.partial` file first and is atomically moved into place.
+  On cancel, quit, `SIGTERM` or failure, the partial file is removed and ffmpeg is stopped.
+  An existing copy is reused only if it's non-empty and still has its audio.
+- **Log:** `~/Library/Logs/Pocketize.log` (**Help › Open Log File**).
 
-- Video goes through `ffmpeg`, found in Homebrew, MacPorts, Nix or `$PATH`. Progress comes from ffmpeg's `-progress` stream.
-- Photos go through ImageIO. RAW is decoded at the target size, so a 45 MP file converts in well under a second.
-- Output is written to a hidden `.partial` file and renamed into place only on success, so a crash or cancel never leaves a half-written file that looks finished.
-- Log: `~/Library/Logs/Pocketize.log` (Help → Open Log File).
+Code map: `EncodeQueue.swift` (queue and state machine), `FFmpeg.swift` (probe, arguments, the running
+process), `PhotoEncoder.swift` (ImageIO), `QuickAction.swift`, `AppDelegate.swift` (entry points,
+menus), `Views.swift`, `SettingsView.swift`.
 
 ## Known limitations
 
-- HDR video (iPhone HLG / Dolby Vision, 10-bit) is converted to 8-bit SDR without tone mapping, so colours can look flat.
-- Photos are converted one at a time; a folder of thousands of RAWs works but isn't parallelised yet.
-- Not notarized; see Install.
+- HDR video (iPhone HLG / Dolby Vision, 10-bit) is converted to 8-bit SDR without tone mapping, so it can look flat.
+- One file is processed at a time. x264 already uses every core, but photo batches could go faster in parallel.
+- No Mac App Store version: the app isn't sandboxed because it writes next to your files and runs your own ffmpeg.
+
+## Releasing
+
+Signed, notarized builds are made with `make release` or by pushing a `v*` tag. See [docs/RELEASING.md](docs/RELEASING.md).
 
 ## License
 
-MIT
+[MIT](LICENSE)

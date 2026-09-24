@@ -21,6 +21,7 @@ fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/Pocketize" "$APP/Contents/MacOS/Pocketize"
+cp -R "extras/Optimize for iPhone.workflow" "$APP/Contents/Resources/"
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" Resources/Info.plist > "$APP/Contents/Info.plist"
 
 # App icon from the 1024px master (re-render it with scripts/make-icon.swift).
@@ -33,6 +34,12 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "${ICONSET:h}"
 
-# Ad-hoc signature; set SIGN_IDENTITY to sign with a Developer ID instead.
-codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$APP"
+# Ad-hoc signature by default. For distribution set SIGN_IDENTITY to a
+# "Developer ID Application: …" identity; notarization needs the hardened
+# runtime (--options runtime) and a secure timestamp.
+IDENTITY="${SIGN_IDENTITY:--}"
+SIGN_ARGS=(--force --options runtime --entitlements Resources/Pocketize.entitlements --sign "$IDENTITY")
+[[ "$IDENTITY" != "-" ]] && SIGN_ARGS+=(--timestamp)
+codesign "${SIGN_ARGS[@]}" "$APP"
+codesign --verify --strict --verbose=1 "$APP"
 echo "Built $APP ($VERSION build $BUILD)"

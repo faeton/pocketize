@@ -49,7 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Finder service
 
-    /// NSMessage "optimizeFiles" in Info.plist → right-click > Services > Optimize for iPhone.
+    /// NSMessage "optimizeFiles" in Info.plist → right-click > Services > Open in Pocketize.
     @objc func optimizeFiles(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>?) {
         let urls = pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
         enqueue(urls, external: true)
@@ -139,6 +139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate()
     }
 
+    @objc func installQuickAction() {
+        QuickAction.shared.installInteractively()
+    }
+
     @objc func openProjectPage() {
         NSWorkspace.shared.open(URL(string: "https://github.com/faeton/pocketize")!)
     }
@@ -165,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(withTitle: "About Pocketize", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: "Install Finder Quick Action…", action: #selector(installQuickAction), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Pocketize", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
