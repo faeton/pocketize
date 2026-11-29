@@ -16,7 +16,7 @@
 
 ---
 
-A 150 MB GoPro clip becomes about 50 MB. A 6 MB camera JPEG becomes 850 KB. An 11 MB Nikon RAW becomes a 900 KB HEIC.
+A 150 MB GoPro clip becomes about 50 MB. A 6 MB camera JPEG or an 11 MB Nikon RAW becomes a HEIC well under 1 MB.
 A few files get their copies right next to them; a whole folder of footage gets a tidy `+iphone` subfolder. Either way they're ready to AirDrop, message or import into Photos.
 
 ## Features
@@ -158,16 +158,19 @@ Under the hood, *Balanced* is x264 CRF 20 / x265 CRF 24 / VideoToolbox quality 6
   with orientation applied. All metadata (EXIF, GPS, IPTC, XMP) is copied into the HEIC, with orientation and
   pixel dimensions updated. Multi-image HEIF files use their primary image.
 - **Safety:**
-  - **Provenance:** every output carries an extended attribute (`io.github.faeton.pocketize.source`) recording its original, that file's size and date, and the settings used.
-  - **Reuse and replacement:** an existing file is reused only if the tag matches, and replaced only if it's Pocketize's own output of the same original (settings or the original changed). A folder moved or copied elsewhere is recognised by the original's name, size and date, so its copies aren't redone.
+  - **Provenance:** every output carries an extended attribute (`io.github.faeton.pocketize.source`) recording its original, that file's size, date and a hash of its first and last 64 KB, and the settings used.
+  - **Reuse and replacement:** an existing file is reused only if the tag matches, and replaced only if it's Pocketize's own output of the same original (settings or the original changed). A folder moved or copied elsewhere is recognised by the original's name, size, date and content hash, so its copies aren't redone.
   - **Everything else is never touched:** your files, symlinks, and outputs of other originals, such as `IMG_1.CR3` next to `IMG_1.JPG`. The new copy gets the next free name instead.
   - **Temp files:** encodes go to a randomly named hidden `.partial` file, and ffmpeg is told never to overwrite. The finished file is moved into place only after a final ownership check.
-  - **Stopping:** cancel, quit or `SIGTERM` stops ffmpeg and removes the temp file. A photo mid-conversion finishes first, because ImageIO can't be interrupted.
+  - **Stopping:** cancel, quit or `SIGTERM` stops ffmpeg and removes the temp file. Photos mid-conversion finish first, because ImageIO can't be interrupted.
+- **Sleep:** while converting, the app holds off idle system sleep (the display can still sleep), and lets go when the batch ends.
 - **Log:** `~/Library/Logs/Pocketize.log` (**Help › Open Log File**).
 
-Code map: `EncodeQueue.swift` (queue and state machine), `FFmpeg.swift` (probe, arguments, the running
-process), `PhotoEncoder.swift` (ImageIO), `QuickAction.swift`, `AppDelegate.swift` (entry points,
-menus), `Views.swift`, `SettingsView.swift`.
+Code map: `EncodeQueue.swift` (queue, parallel photos, progress and time left), `Output.swift` (provenance
+tags, picking the output name), `Files.swift` (scanning, Automatic placement), `Settings.swift`,
+`FFmpeg.swift` (probe, arguments, the running process), `PhotoEncoder.swift` (ImageIO), `Dock.swift`
+(Dock progress bar), `QuickAction.swift`, `AppDelegate.swift` (entry points, menus), `Views.swift`,
+`SettingsView.swift`.
 
 ## Known limitations
 
