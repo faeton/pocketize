@@ -17,7 +17,7 @@
 ---
 
 A 150 MB GoPro clip becomes about 50 MB. A 6 MB camera JPEG becomes 850 KB. An 11 MB Nikon RAW becomes a 900 KB HEIC.
-Everything lands in a `+iphone` folder next to the originals, ready to AirDrop, message or import into Photos.
+A few files get their copies right next to them; a whole folder of footage gets a tidy `+iphone` subfolder. Either way they're ready to AirDrop, message or import into Photos.
 
 ## Features
 
@@ -27,7 +27,8 @@ Everything lands in a `+iphone` folder next to the originals, ready to AirDrop, 
 - **Built into Finder:** a Quick Action in the right-click menu, plus Open With, Dock-icon drops and `open -a`.
 - **A proper Mac app:** a live queue with per-file progress, speed and time left. You can add files while it works, and cancel, retry or reveal each file in Finder.
 - **Never overwrites your files:** every output is tagged with the original it came from, and only tagged outputs are ever reused or replaced. A name clash gets a new name (`…_iphone-2.mp4`) instead. Results appear only once complete, and re-runs skip copies that are already up to date.
-- **Fast:** optional Apple VideoToolbox hardware encoding. RAW files are decoded straight to the target size.
+- **Fast:** Apple media-engine (VideoToolbox) HEVC encoding by default on Apple silicon, photos converted several at a time, and RAW files decoded straight to the target size.
+- **Honest progress:** the overall bar and time left are based on measured speed (seconds per photo, seconds per second of video), so a mix of quick photos and long videos moves evenly. The Dock icon shows a progress bar too.
 
 ## Install
 
@@ -131,13 +132,21 @@ next to the Quick Action.
 |---|---|
 | Quality | Best / **Balanced** / Smallest |
 | Video resolution | 720p / **1080p** / 4K (bounding box, never upscales) |
-| Video codec | **H.264** (plays everywhere) / HEVC (~40% smaller) |
-| Hardware encoding | Off / On (VideoToolbox: several times faster, slightly larger files) |
-| Photo size | Full / **4032 px** / 2048 px on the long edge |
-| Output | **Subfolder** (`+iphone`) or next to the original, plus a filename suffix (`_iphone`) |
+| Video codec | H.264 (plays everywhere) / **HEVC** (~40% smaller, plays on every iPhone since the 7) |
+| Hardware encoding | **On on Apple silicon** (VideoToolbox: several times faster, slightly larger files) / Off |
+| Photo size | Full / 4032 px / **2048 px** on the long edge |
+| Output | **Automatic**, subfolder (`+iphone`) or next to the original, plus a filename suffix (`_iphone`) |
 | Quit when finished | **On**: only for Finder-started batches that fully succeeded |
 
-Under the hood, *Balanced* is x264 CRF 20 / x265 CRF 24 / HEIC quality 0.8.
+**Output placement.** *Automatic* puts copies next to the original, or into the subfolder when that
+folder holds 5 or more photos and videos. It counts the folder's originals on disk, not how many you
+selected, so re-running one file from a big folder still finds its copy in the subfolder. Whatever the
+mode, an up-to-date copy in the other place is reused instead of encoding a second one. The suffix may
+be empty inside the subfolder (`+iphone/GX010042.mp4`); next to the original it falls back to `_iphone`.
+
+Settings you've changed are kept; the defaults above only apply to settings you never touched.
+
+Under the hood, *Balanced* is x264 CRF 20 / x265 CRF 24 / VideoToolbox quality 65 / HEIC quality 0.8.
 
 ## How it works
 
@@ -150,7 +159,7 @@ Under the hood, *Balanced* is x264 CRF 20 / x265 CRF 24 / HEIC quality 0.8.
   pixel dimensions updated. Multi-image HEIF files use their primary image.
 - **Safety:**
   - **Provenance:** every output carries an extended attribute (`io.github.faeton.pocketize.source`) recording its original, that file's size and date, and the settings used.
-  - **Reuse and replacement:** an existing file is reused only if the tag matches, and replaced only if it's Pocketize's own output of the same original (settings or the original changed).
+  - **Reuse and replacement:** an existing file is reused only if the tag matches, and replaced only if it's Pocketize's own output of the same original (settings or the original changed). A folder moved or copied elsewhere is recognised by the original's name, size and date, so its copies aren't redone.
   - **Everything else is never touched:** your files, symlinks, and outputs of other originals, such as `IMG_1.CR3` next to `IMG_1.JPG`. The new copy gets the next free name instead.
   - **Temp files:** encodes go to a randomly named hidden `.partial` file, and ffmpeg is told never to overwrite. The finished file is moved into place only after a final ownership check.
   - **Stopping:** cancel, quit or `SIGTERM` stops ffmpeg and removes the temp file. A photo mid-conversion finishes first, because ImageIO can't be interrupted.
@@ -163,7 +172,7 @@ menus), `Views.swift`, `SettingsView.swift`.
 ## Known limitations
 
 - HDR video (iPhone HLG / Dolby Vision, 10-bit) is converted to 8-bit SDR without tone mapping, so it can look flat.
-- One file is processed at a time. x264 already uses every core, but photo batches could go faster in parallel.
+- Videos are encoded one at a time (x264/x265 and the media engine already use the whole machine); photos run several at a time.
 - No Mac App Store version: the app isn't sandboxed because it writes next to your files and runs your own ffmpeg.
 
 ## Releasing

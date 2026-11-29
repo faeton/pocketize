@@ -2,21 +2,30 @@ import SwiftUI
 
 struct SettingsView: View {
     @AppStorage(SettingsKey.resolution) private var resolution: Resolution = .hd1080
-    @AppStorage(SettingsKey.codec) private var codec: Codec = .h264
+    @AppStorage(SettingsKey.codec) private var codec: Codec = .hevc
     @AppStorage(SettingsKey.quality) private var quality: Quality = .balanced
-    @AppStorage(SettingsKey.hardware) private var hardware = false
-    @AppStorage(SettingsKey.photoSize) private var photoSize: PhotoSize = .px4032
-    @AppStorage(SettingsKey.outputMode) private var outputMode: OutputMode = .subfolder
+    @AppStorage(SettingsKey.hardware) private var hardware = FFmpegTools.isAppleSilicon
+    @AppStorage(SettingsKey.photoSize) private var photoSize: PhotoSize = .px2048
+    @AppStorage(SettingsKey.outputMode) private var outputMode: OutputMode = .automatic
     @AppStorage(SettingsKey.subfolderName) private var subfolderName = EncodeSettings.defaultSubfolder
     @AppStorage(SettingsKey.suffix) private var suffix = EncodeSettings.defaultSuffix
     @AppStorage(SettingsKey.quitWhenDone) private var quitWhenDone = true
     @ObservedObject private var quickAction = QuickAction.shared
 
-    private var example: String {
-        let s = EncodeSettings.current
+    private func example(inSubfolder: Bool) -> String {
         let src = URL(fileURLWithPath: "/Trip/GX010042.MP4")
-        let out = s.outputURL(for: src, kind: .video)
-        return out.path.replacingOccurrences(of: "/Trip/", with: "")
+        return EncodeSettings.current.outputURL(for: src, kind: .video, inSubfolder: inSubfolder)
+            .path.replacingOccurrences(of: "/Trip/", with: "")
+    }
+
+    private var examples: [(String, String)] {
+        switch outputMode {
+        case .automatic:
+            [("A few files", example(inSubfolder: false)),
+             ("\(EncodeSettings.automaticSubfolderThreshold)+ in a folder", example(inSubfolder: true))]
+        case .subfolder: [("Example", example(inSubfolder: true))]
+        case .sameFolder: [("Example", example(inSubfolder: false))]
+        }
     }
 
     var body: some View {
@@ -42,17 +51,31 @@ struct SettingsView: View {
             }
 
             Section("Output") {
-                Picker("Save", selection: $outputMode) {
+                Picker(selection: $outputMode) {
                     ForEach(OutputMode.allCases) { Text($0.label).tag($0) }
+                } label: {
+                    Text("Save")
+                    if outputMode == .automatic {
+                        Text("Next to the original, or in a subfolder when its folder has \(EncodeSettings.automaticSubfolderThreshold) or more photos and videos.")
+                    }
                 }
-                if outputMode == .subfolder {
+                if outputMode != .sameFolder {
                     TextField("Folder name", text: $subfolderName)
                 }
-                TextField("Filename suffix", text: $suffix)
-                LabeledContent("Example") {
-                    Text(example)
-                        .font(.system(.body, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                TextField(text: $suffix, prompt: Text("none")) {
+                    Text("Filename suffix")
+                    if outputMode != .subfolder {
+                        Text("Can be empty in the subfolder; next to the original it falls back to \(EncodeSettings.defaultSuffix).")
+                    }
+                }
+                ForEach(examples, id: \.0) { label, path in
+                    LabeledContent(label) {
+                        Text(path)
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
             }
 

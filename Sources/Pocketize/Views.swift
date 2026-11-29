@@ -206,8 +206,8 @@ struct HeaderView: View {
         case .idle:
             return "Preparing…"
         case .running:
-            var parts = ["Working on \(queue.currentPosition ?? 1) of \(queue.jobs.count)"]
-            if let eta = queue.etaSeconds { parts.append(Fmt.remaining(eta)) }
+            var parts = ["\(queue.batchFinished) of \(queue.batchCount) done"]
+            parts.append(queue.etaSeconds.map(Fmt.remaining) ?? "Estimating time…")
             return parts.joined(separator: " · ")
         case .finished:
             return summary
@@ -254,9 +254,11 @@ struct HeaderView: View {
                     }
                 }
 
+                // Eased between updates so the bar glides instead of stepping.
                 ProgressView(value: queue.overall)
                     .progressViewStyle(.linear)
                     .tint(queue.phase == .finished ? icon.color : .accentColor)
+                    .animation(.linear(duration: 0.6), value: queue.overall)
 
                 Text(subtitle)
                     .font(.callout)
@@ -313,6 +315,7 @@ struct JobRow: View {
                         ProgressView(value: job.progress)
                             .progressViewStyle(.linear)
                             .controlSize(.small)
+                            .animation(.linear(duration: 0.5), value: job.progress)
                     } else {
                         ProgressView()
                             .progressViewStyle(.linear)
@@ -338,6 +341,8 @@ struct JobRow: View {
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture(count: 2) { reveal(outputExists ? job.out : job.src) }
+        // Thumbnails load as rows scroll into view, not all at once for a big folder.
+        .onAppear { Thumbnails.load(for: job) }
         .contextMenu {
             Button("Show Converted File in Finder") { reveal(job.out) }.disabled(!outputExists)
             Button("Show Original in Finder") { reveal(job.src) }

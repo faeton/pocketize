@@ -27,9 +27,15 @@ final class MediaJob: ObservableObject, Identifiable {
     let kind: MediaKind
     let settings: EncodeSettings
     let srcBytes: Int64
+    /// Whether the output goes into the subfolder (decided when queued).
+    let inSubfolder: Bool
+    /// The output name this file asks for; the queue may pick another one (…-2)
+    /// to avoid a file Pocketize doesn't own.
+    let preferred: URL
+    /// The other placement, checked for an existing up-to-date copy.
+    let alternate: URL
 
-    /// Where the output goes. Starts as the preferred name; the queue may pick
-    /// another one (…-2) to avoid a file Pocketize doesn't own.
+    /// Where the output actually goes.
     @Published var out: URL
     /// Video probe; filled in shortly after the job is queued.
     @Published var info: VideoInfo?
@@ -39,18 +45,37 @@ final class MediaJob: ObservableObject, Identifiable {
     @Published var outBytes: Int64 = 0
     @Published var thumbnail: NSImage?
 
+    var thumbnailRequested = false
     var probeTask: Task<VideoInfo?, Never>?
+    /// Set by Cancel; checked between steps and after a photo finishes.
+    var cancelRequested = false
+    var process: EncodeProcess?
+    /// Which batch this job belongs to, for the header's progress.
+    var batch = 0
+    /// When ffmpeg started on it, for measuring encode speed.
+    var encodeStartedAt: Date?
 
-    init(src: URL, kind: MediaKind, settings: EncodeSettings) {
+    init(src: URL, kind: MediaKind, settings: EncodeSettings, inSubfolder: Bool) {
         self.src = src
         self.kind = kind
         self.settings = settings
-        out = settings.outputURL(for: src, kind: kind)
+        self.inSubfolder = inSubfolder
+        preferred = settings.outputURL(for: src, kind: kind, inSubfolder: inSubfolder)
+        alternate = settings.outputURL(for: src, kind: kind, inSubfolder: !inSubfolder)
+        out = preferred
         srcBytes = FileMeta.size(src)
     }
 
-    var provenance: Provenance {
-        Provenance(source: src, settings: settings.fingerprint(for: kind))
+    /// The tag its output will carry. Reads the original, so it's computed off the main thread.
+    func makeProvenance() async -> Provenance {
+        let (src, fingerprint) = (src, settings.fingerprint(for: kind))
+        return await Task.detached(priority: .utility) { Provenance(source: src, settings: fingerprint) }.value
+    }
+
+    /// Untagged files are adopted only in the subfolder, and only with a suffix:
+    /// with none, `+iphone/photo.heic` could just as well be the user's own file.
+    var mayAdoptLegacy: Bool {
+        inSubfolder && !settings.suffix(inSubfolder: true).isEmpty
     }
 
     /// Whether the encode reports real progress (videos with a known length).
@@ -58,15 +83,10 @@ final class MediaJob: ObservableObject, Identifiable {
         kind == .video && (info?.duration ?? 0) > 0
     }
 
-    /// Relative cost used for overall progress and ETA: seconds of video, ~1 per photo.
-    var weight: Double {
-        switch kind {
-        case .video:
-            let duration = info?.duration ?? 0
-            return duration > 0 ? duration : 30
-        case .photo:
-            return 1
-        }
+    /// Seconds of video to encode; a guess until the probe has run.
+    var videoSeconds: Double {
+        let duration = info?.duration ?? 0
+        return duration > 0 ? duration : 30
     }
 }
 
@@ -81,6 +101,8 @@ final class EncodeQueue: ObservableObject {
     @Published private(set) var overall: Double = 0
     @Published private(set) var etaSeconds: Double?
     @Published private(set) var currentJobID: UUID?
+    @Published private(set) var batchCount = 0
+    @Published private(set) var batchFinished = 0
     @Published private(set) var logLines: [String] = []
     @Published private(set) var ffmpegMissing = false
     @Published private(set) var wasCancelled = false
@@ -92,27 +114,30 @@ final class EncodeQueue: ObservableObject {
     /// Called whenever files are added or retried, before work starts.
     var onWorkAdded: (() -> Void)?
 
+    /// Photos convert in parallel (ImageIO is single-threaded per image); videos run
+    /// alone, since x264/x265 and the media engine already use the whole machine.
+    private let photoConcurrency = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount / 2))
+
     private var tools: FFmpegTools?
     private var worker: Task<Void, Never>?
-    private var current: EncodeProcess?
     private var stopRequested = false
-    private var cancelCurrent = false
     private var quitCompletion: (() -> Void)?
-    /// Lowercased output paths claimed this session, so two inputs never share one.
-    private var reserved: Set<String> = []
+    /// Lowercased output paths claimed this session, mapped to the source that claimed
+    /// them, so two inputs never share one but the same input can come back to its own.
+    private var reserved: [String: String] = [:]
     /// Probes run one at a time, off the main thread.
     private let probeQueue = DispatchQueue(label: "pocketize.probe", qos: .utility)
-    private var batchStart: Date?
-    private var batchDoneWeight = 0.0
+    /// Holds off idle system sleep while converting (the display may still sleep).
+    private var activity: NSObjectProtocol?
+    /// Output folders this app created, removed at the end if they stayed empty
+    /// (not earlier: a parallel photo may be about to write into one).
+    private var createdFolders: Set<URL> = []
+    private var currentBatch = 0
+    private var stats = BatchStats()
 
     var failureCount: Int { jobs.filter { $0.state.isFailure }.count }
     var blockedCount: Int { jobs.filter { $0.state == .waiting && !runnable($0) }.count }
     var isBusy: Bool { worker != nil }
-
-    var currentPosition: Int? {
-        guard let id = currentJobID, let i = jobs.firstIndex(where: { $0.id == id }) else { return nil }
-        return i + 1
-    }
 
     // MARK: Adding
 
@@ -120,18 +145,24 @@ final class EncodeQueue: ObservableObject {
     @discardableResult
     func add(_ urls: [URL]) -> Int {
         let settings = EncodeSettings.current
+        let context = ScanContext(settings: settings)
         let known = Set(jobs.filter { !$0.state.isFinished }.map(\.src))
-        let found = MediaScanner.media(from: urls, settings: settings).filter { !known.contains($0) }
+        var seen = known
+        let found = MediaScanner.media(from: urls, context: context).filter { seen.insert($0).inserted }
         guard !found.isEmpty else { return 0 }
 
         if tools == nil { tools = FFmpegTools.locate() }
 
         let newJobs = found.compactMap { url in
-            MediaKind(url: url).map { MediaJob(src: url, kind: $0, settings: settings) }
+            MediaKind(url: url).map {
+                MediaJob(src: url, kind: $0, settings: settings, inSubfolder: context.usesSubfolder(for: url))
+            }
         }
         onWorkAdded?()
+        for job in newJobs { job.batch = currentBatch }
         jobs += newJobs
         for job in newJobs { prepare(job) }
+        workAdded()
         resume()
         return newJobs.count
     }
@@ -142,11 +173,11 @@ final class EncodeQueue: ObservableObject {
         guard tools != nil else { return updateFFmpegMissing() }
         onWorkAdded?()
         for job in jobs where job.kind == .video && job.info == nil && job.state == .waiting { prepare(job) }
+        workAdded()
         resume()
     }
 
     private func prepare(_ job: MediaJob) {
-        Thumbnails.load(for: job)
         guard job.kind == .video, let tools else { return }
         let src = job.src
         let queue = probeQueue
@@ -171,8 +202,8 @@ final class EncodeQueue: ObservableObject {
             job.state = .cancelled
             recomputeOverall()
         case .working:
-            cancelCurrent = true
-            current?.cancel()
+            job.cancelRequested = true
+            job.process?.cancel()
         default:
             break
         }
@@ -182,18 +213,24 @@ final class EncodeQueue: ObservableObject {
         stopRequested = true
         wasCancelled = true
         for job in jobs where job.state == .waiting { job.state = .cancelled }
-        cancelCurrent = true
-        current?.cancel()
+        cancelWorking()
         recomputeOverall()
     }
 
     func retry(_ job: MediaJob) {
         guard job.state.isFailure || job.state == .cancelled else { return }
+        // The same file may have been dropped again meanwhile; never run it twice at once.
+        guard !jobs.contains(where: { $0 !== job && $0.src == job.src && !$0.state.isFinished }) else {
+            return NSSound.beep()
+        }
         onWorkAdded?()
         job.state = .waiting
         job.progress = 0
         job.speed = 0
+        job.out = job.preferred
+        job.batch = currentBatch
         if job.kind == .video, job.info == nil { prepare(job) }
+        workAdded()
         resume()
     }
 
@@ -206,15 +243,23 @@ final class EncodeQueue: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
-    /// Stops after cleaning up the current item (ffmpeg stopped, temp file removed),
+    /// Stops after cleaning up the current items (ffmpeg stopped, temp files removed),
     /// then calls `completion`. Used when the app quits.
     func stopForQuit(_ completion: @escaping () -> Void) {
+        // Flag the encodes as cancelled before any signal goes out, so a stopped
+        // ffmpeg reads as cancelled rather than failed.
+        stopRequested = true
+        cancelWorking()
         ChildProcesses.shared.terminateAll() // probes too
         guard isBusy else { return completion() }
         quitCompletion = completion
-        stopRequested = true
-        cancelCurrent = true
-        current?.cancel()
+    }
+
+    private func cancelWorking() {
+        for job in jobs where job.state == .working {
+            job.cancelRequested = true
+            job.process?.cancel()
+        }
     }
 
     // MARK: Work loop
@@ -226,11 +271,26 @@ final class EncodeQueue: ObservableObject {
         updateFFmpegMissing()
         guard worker == nil, jobs.contains(where: { runnable($0) }) else { return }
         if phase != .running {
-            batchStart = nil
-            batchDoneWeight = 0
+            // A new batch: progress and time left count only this work.
+            currentBatch += 1
+            stats = BatchStats()
+            for job in jobs where job.state == .waiting { job.batch = currentBatch }
         }
         phase = .running
+        recomputeOverall()
+        if activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .idleSystemSleepDisabled],
+                reason: "Converting videos and photos"
+            )
+        }
         worker = Task { await runLoop() }
+    }
+
+    /// Work arrived: progress may go down again, and the end time is estimated afresh.
+    private func workAdded() {
+        stats.overallFloor = 0
+        stats.predictedEnd = nil
     }
 
     private func runnable(_ job: MediaJob) -> Bool {
@@ -242,17 +302,39 @@ final class EncodeQueue: ObservableObject {
     }
 
     private func runLoop() async {
-        // Re-checks stopRequested each time, so work added during a stop still runs.
-        while !stopRequested, let job = jobs.first(where: { runnable($0) }) {
-            await process(job)
+        await withTaskGroup(of: Void.self) { group in
+            var inFlight = 0
+            // Re-checks stopRequested and the queue each time, so work added meanwhile runs.
+            while true {
+                let next = stopRequested ? nil : jobs.first(where: { runnable($0) })
+                if let next, next.kind == .photo, inFlight < photoConcurrency {
+                    begin(next)
+                    group.addTask { await self.process(next) }
+                    inFlight += 1
+                } else if let next, next.kind == .video, inFlight == 0 {
+                    begin(next)
+                    await process(next)
+                } else if inFlight > 0 {
+                    await group.next()
+                    inFlight -= 1
+                } else {
+                    break
+                }
+            }
         }
         worker = nil
+        if let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
+        for folder in createdFolders { rmdir(folder.path) } // only succeeds when empty
+        createdFolders = []
         currentJobID = nil
         etaSeconds = nil
         phase = .finished
         updateFFmpegMissing()
         recomputeOverall()
-        NSApp.dockTile.badgeLabel = nil
+        DockProgress.clear()
 
         if let quitCompletion {
             self.quitCompletion = nil
@@ -261,14 +343,19 @@ final class EncodeQueue: ObservableObject {
         onBatchFinished?(failureCount, wasCancelled, blockedCount)
     }
 
-    private func process(_ job: MediaJob) async {
+    /// Marks a job as started; synchronous so the loop never picks it twice.
+    private func begin(_ job: MediaJob) {
         currentJobID = job.id
-        cancelCurrent = false
+        job.cancelRequested = false
+        job.encodeStartedAt = nil
         job.state = .working
         job.progress = 0
         job.speed = 0
-        if batchStart == nil { batchStart = Date() }
+        if stats.start == nil { stats.start = Date() }
+        if job.kind == .photo { stats.photoStarted() }
+    }
 
+    private func process(_ job: MediaJob) async {
         switch job.kind {
         case .video: await processVideo(job)
         case .photo: await processPhoto(job)
@@ -276,19 +363,23 @@ final class EncodeQueue: ObservableObject {
 
         if job.state == .done || job.state == .skipped { hasOutputs = true }
         if job.state.isFailure { showLog = true }
-        // Throughput for the ETA comes only from work actually encoded: skips are
-        // instant, and failed or cancelled items count only the part they got through.
-        switch job.state {
-        case .done: batchDoneWeight += job.weight
-        case .failed, .cancelled: batchDoneWeight += job.weight * job.progress
-        default: break
+        // Encode speed is measured only from work actually encoded: skips are instant,
+        // and failed or cancelled items count only the part they got through.
+        switch job.kind {
+        case .photo:
+            stats.photoFinished(converted: job.state == .done)
+        case .video:
+            if let started = job.encodeStartedAt {
+                let fraction = job.state == .done ? 1 : job.progress
+                stats.videoFinished(seconds: job.videoSeconds * fraction, took: Date().timeIntervalSince(started))
+            }
         }
         recomputeOverall()
     }
 
     /// True when the user cancelled this item (or everything) while it was being prepared.
     private func checkCancelled(_ job: MediaJob) -> Bool {
-        guard cancelCurrent || stopRequested else { return false }
+        guard job.cancelRequested || stopRequested else { return false }
         job.state = .cancelled
         log("Cancelled: \(job.src.lastPathComponent)")
         return true
@@ -307,13 +398,15 @@ final class EncodeQueue: ObservableObject {
         if checkCancelled(job) { return }
         guard let info else { return fail(job, "Couldn't read video info") }
 
-        let decision = await resolveDestination(for: job) { url in
+        let provenance = await job.makeProvenance()
+        if checkCancelled(job) { return }
+        let decision = await resolveDestination(for: job, provenance: provenance) { url in
             // An untagged file from an older version: reuse only if it isn't empty and
             // kept the audio (early versions of this tool dropped it).
             FileMeta.size(url) > 0 && (!info.hasAudio || tools.audioStreamCount(url) > 0)
         }
         if checkCancelled(job) { return }
-        guard let (out, replacing) = handle(decision, for: job) else { return }
+        guard let (out, replacing) = handle(decision, for: job, provenance: provenance) else { return }
 
         guard makeOutputFolder(for: out, job: job) else { return }
         let partial = Destination.partialURL(for: out)
@@ -323,7 +416,8 @@ final class EncodeQueue: ObservableObject {
             executable: tools.ffmpeg,
             arguments: FFmpegTools.encodeArguments(src: job.src, out: partial, info: info, settings: job.settings)
         )
-        current = process
+        job.process = process
+        job.encodeStartedAt = Date()
         let result = await process.run(duration: info.duration) { [weak self] fraction, speed in
             MainActor.assumeIsolated {
                 guard job.state == .working else { return }
@@ -332,11 +426,11 @@ final class EncodeQueue: ObservableObject {
                 self?.recomputeOverall()
             }
         }
-        current = nil
+        job.process = nil
 
         switch result {
-        case .ok where !cancelCurrent:
-            publish(job, partial: partial, out: out, replacing: replacing)
+        case .ok where !job.cancelRequested:
+            publish(job, partial: partial, out: out, replacing: replacing, provenance: provenance)
         case .ok, .cancelled:
             discard(partial)
             job.state = .cancelled
@@ -350,9 +444,11 @@ final class EncodeQueue: ObservableObject {
     }
 
     private func processPhoto(_ job: MediaJob) async {
-        let decision = await resolveDestination(for: job) { FileMeta.size($0) > 0 }
+        let provenance = await job.makeProvenance()
         if checkCancelled(job) { return }
-        guard let (out, replacing) = handle(decision, for: job) else { return }
+        let decision = await resolveDestination(for: job, provenance: provenance) { FileMeta.size($0) > 0 }
+        if checkCancelled(job) { return }
+        guard let (out, replacing) = handle(decision, for: job, provenance: provenance) else { return }
 
         guard makeOutputFolder(for: out, job: job) else { return }
         let partial = Destination.partialURL(for: out)
@@ -369,7 +465,7 @@ final class EncodeQueue: ObservableObject {
             }
         }.value
 
-        if cancelCurrent {
+        if job.cancelRequested {
             discard(partial)
             job.state = .cancelled
             log("Cancelled: \(job.src.lastPathComponent)")
@@ -377,39 +473,57 @@ final class EncodeQueue: ObservableObject {
             discard(partial)
             fail(job, error)
         } else {
-            publish(job, partial: partial, out: out, replacing: replacing)
+            publish(job, partial: partial, out: out, replacing: replacing, provenance: provenance)
         }
     }
 
     // MARK: Output files
 
-    private func resolveDestination(for job: MediaJob, legacyIsUsable: @escaping (URL) -> Bool) async -> Destination.Decision {
-        let (src, preferred, provenance, reserved) = (job.src, job.out, job.provenance, reserved)
-        let adoptLegacy = job.settings.outputMode == .subfolder
-        return await Task.detached(priority: .utility) {
-            Destination.resolve(
-                source: src,
-                preferred: preferred,
-                provenance: provenance,
-                reserved: reserved,
-                adoptLegacy: adoptLegacy,
-                legacyIsUsable: legacyIsUsable
-            )
-        }.value
+    /// Resolves off the main thread against a snapshot of the reservations. Photos
+    /// resolve in parallel, so a name another job claimed meanwhile means trying again.
+    private func resolveDestination(
+        for job: MediaJob,
+        provenance: Provenance,
+        legacyIsUsable: @escaping (URL) -> Bool
+    ) async -> Destination.Decision {
+        let (preferred, alternate, adoptLegacy) = (job.preferred, job.alternate, job.mayAdoptLegacy)
+        for _ in 0..<20 {
+            let reserved = reserved
+            let decision = await Task.detached(priority: .utility) {
+                Destination.resolve(
+                    preferred: preferred,
+                    alternates: [alternate],
+                    provenance: provenance,
+                    reserved: reserved,
+                    adoptLegacy: adoptLegacy,
+                    legacyIsUsable: legacyIsUsable
+                )
+            }.value
+            switch decision {
+            case .write(let url, _), .reuse(let url, _):
+                if let owner = self.reserved[url.path.lowercased()], owner != provenance.source { continue }
+            case .none:
+                break
+            }
+            return decision
+        }
+        return .none("Couldn't pick a free output name for \(preferred.lastPathComponent)")
     }
 
     /// Applies a destination decision; returns where to write, or nil if the job is settled.
-    private func handle(_ decision: Destination.Decision, for job: MediaJob) -> (URL, Bool)? {
+    /// Must run right after `resolveDestination` returns, with no suspension in between.
+    private func handle(_ decision: Destination.Decision, for job: MediaJob, provenance: Provenance) -> (URL, Bool)? {
         switch decision {
-        case .reuse(let url):
-            reserved.insert(url.path.lowercased())
+        case .reuse(let url, let retag):
+            reserved[url.path.lowercased()] = provenance.source
+            if retag { provenance.write(to: url) }
             job.out = url
             skip(job)
             return nil
         case .write(let url, let replacing):
-            reserved.insert(url.path.lowercased())
-            if url != job.out {
-                log("\(job.out.lastPathComponent) belongs to another file; saving as \(url.lastPathComponent)")
+            reserved[url.path.lowercased()] = provenance.source
+            if url != job.preferred {
+                log("\(job.preferred.lastPathComponent) belongs to another file; saving as \(url.lastPathComponent)")
             }
             job.out = url
             if replacing { log("Redo (settings or original changed): \(url.lastPathComponent)") }
@@ -421,8 +535,11 @@ final class EncodeQueue: ObservableObject {
     }
 
     private func makeOutputFolder(for out: URL, job: MediaJob) -> Bool {
+        let folder = out.deletingLastPathComponent()
+        guard !FileManager.default.fileExists(atPath: folder.path) else { return true }
         do {
-            try FileManager.default.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            createdFolders.insert(folder)
             return true
         } catch {
             fail(job, "Can't create output folder: \(error.localizedDescription)")
@@ -430,15 +547,13 @@ final class EncodeQueue: ObservableObject {
         }
     }
 
-    /// Removes a temp file, and its folder too if that leaves it empty.
     private func discard(_ partial: URL) {
         try? FileManager.default.removeItem(at: partial)
-        rmdir(partial.deletingLastPathComponent().path) // only succeeds when empty
     }
 
-    private func publish(_ job: MediaJob, partial: URL, out: URL, replacing: Bool) {
+    private func publish(_ job: MediaJob, partial: URL, out: URL, replacing: Bool, provenance: Provenance) {
         do {
-            try Destination.publish(partial, to: out, replacing: replacing, provenance: job.provenance)
+            try Destination.publish(partial, to: out, replacing: replacing, provenance: provenance)
         } catch {
             discard(partial)
             return fail(job, "Couldn't save: \(error.localizedDescription)")
@@ -470,29 +585,152 @@ final class EncodeQueue: ObservableObject {
 
     // MARK: Progress
 
+    /// Progress is time-based: each job counts for how long it's expected to take,
+    /// from speeds measured in this batch (or rough defaults until there are some).
+    /// That keeps a mixed batch of quick photos and long videos moving evenly, and the
+    /// bar never jumps back unless new work arrives.
     private func recomputeOverall() {
-        let active = jobs.filter { $0.state != .cancelled || $0.progress > 0 }
-        let total = active.reduce(0) { $0 + $1.weight }
-        let done = active.reduce(0) { sum, job in
-            sum + job.weight * (job.state.isFinished ? 1 : job.progress)
-        }
-        overall = total > 0 ? min(1, done / total) : 0
+        let batch = jobs.filter { $0.batch == currentBatch && ($0.state != .cancelled || $0.progress > 0) }
+        batchCount = batch.count
+        batchFinished = batch.filter { $0.state.isFinished }.count
 
-        guard phase == .running, let start = batchStart else { return }
-        let elapsed = Date().timeIntervalSince(start)
-        let working = jobs.first { $0.id == currentJobID && $0.state == .working }
-        let processed = batchDoneWeight + (working.map { $0.weight * $0.progress } ?? 0)
-        let remaining = jobs.reduce(0) { sum, job in
+        guard phase == .running else {
+            overall = batch.isEmpty ? 0 : Double(batchFinished) / Double(batch.count)
+            etaSeconds = nil
+            return
+        }
+
+        let model = CostModel(stats: stats, photoConcurrency: photoConcurrency, settings: batch.first?.settings ?? EncodeSettings())
+        var remaining = 0.0, total = 0.0
+        for job in batch {
+            let cost = model.cost(of: job)
+            total += cost
             switch job.state {
-            case .waiting: sum + job.weight
-            case .working: sum + job.weight * (1 - job.progress)
-            default: sum
+            case .waiting: remaining += cost
+            case .working: remaining += model.remaining(of: job)
+            default: break
             }
         }
-        // No ETA while a video of unknown length is running: there's nothing to measure.
-        let measurable = working?.kind != .video || working?.hasDeterminateProgress == true
-        etaSeconds = measurable && elapsed > 3 && processed > 0 ? remaining / (processed / elapsed) : nil
-        let pct = "\(Int(overall * 100))%"
-        if NSApp.dockTile.badgeLabel != pct { NSApp.dockTile.badgeLabel = pct }
+
+        let now = Date()
+        let elapsed = stats.start.map { now.timeIntervalSince($0) } ?? 0
+        // Smooth the predicted end time rather than the countdown, so the countdown
+        // still ticks down steadily while estimates wobble.
+        let rawEnd = now.addingTimeInterval(remaining)
+        if let previous = stats.predictedEnd, let last = stats.lastEstimate {
+            let alpha = 1 - exp(-now.timeIntervalSince(last) / 4)
+            let smoothed = previous.addingTimeInterval(rawEnd.timeIntervalSince(previous) * alpha)
+            // Never let smoothing put the end in the past (or near it) while work remains.
+            stats.predictedEnd = max(smoothed, now.addingTimeInterval(remaining / 2))
+        } else {
+            stats.predictedEnd = rawEnd
+        }
+        stats.lastEstimate = now
+        let smoothedRemaining = max(0, stats.predictedEnd!.timeIntervalSince(now))
+
+        // Something real to go on: a finished item, or ffmpeg reporting its speed.
+        let measured = model.isMeasured || batch.contains {
+            $0.state == .working && $0.kind == .video && $0.speed > 0 && $0.hasDeterminateProgress
+        }
+        let fraction: Double
+        if measured, elapsed > 0 {
+            fraction = elapsed / (elapsed + smoothedRemaining)
+        } else {
+            fraction = total > 0 ? 1 - remaining / total : 0
+        }
+        // 100% only once everything has actually finished.
+        let ceiling = batchFinished == batch.count ? 1 : 0.99
+        overall = min(ceiling, max(stats.overallFloor, fraction))
+        stats.overallFloor = overall
+
+        etaSeconds = measured && elapsed > 3 ? smoothedRemaining : nil
+        DockProgress.update(overall)
+    }
+}
+
+/// Speeds measured during one batch.
+struct BatchStats {
+    var start: Date?
+    var overallFloor = 0.0
+    var predictedEnd: Date?
+    var lastEstimate: Date?
+
+    /// Wall-clock time with at least one photo converting (photos run in parallel,
+    /// videos alone, so the two never overlap).
+    private(set) var photoTime: TimeInterval = 0
+    private(set) var photosConverted = 0
+    private var photosInFlight = 0
+    private var photoActiveSince: Date?
+
+    private(set) var videoTime: TimeInterval = 0
+    private(set) var videoSecondsEncoded = 0.0
+
+    mutating func photoStarted() {
+        if photosInFlight == 0 { photoActiveSince = Date() }
+        photosInFlight += 1
+    }
+
+    mutating func photoFinished(converted: Bool) {
+        if converted { photosConverted += 1 }
+        photosInFlight = max(0, photosInFlight - 1)
+        if photosInFlight == 0, let since = photoActiveSince {
+            photoTime += Date().timeIntervalSince(since)
+            photoActiveSince = nil
+        }
+    }
+
+    /// Photo time including the stretch still running.
+    var livePhotoTime: TimeInterval {
+        photoTime + (photoActiveSince.map { Date().timeIntervalSince($0) } ?? 0)
+    }
+
+    mutating func videoFinished(seconds: Double, took: TimeInterval) {
+        guard seconds > 0, took > 0 else { return }
+        videoSecondsEncoded += seconds
+        videoTime += took
+    }
+}
+
+/// Expected seconds of work per job.
+@MainActor
+struct CostModel {
+    /// Wall-clock seconds per photo, with photos running in parallel.
+    let secondsPerPhoto: Double
+    /// Wall-clock seconds per second of video.
+    let secondsPerVideoSecond: Double
+    let isMeasured: Bool
+
+    init(stats: BatchStats, photoConcurrency: Int, settings: EncodeSettings) {
+        // Floored so a burst of instant conversions can't make the remaining photos free.
+        let measuredPhoto = stats.photosConverted >= 1 ? max(0.02, stats.livePhotoTime / Double(stats.photosConverted)) : nil
+        let measuredVideo = stats.videoSecondsEncoded >= 5 ? max(0.005, stats.videoTime / stats.videoSecondsEncoded) : nil
+        secondsPerPhoto = measuredPhoto ?? 0.6 / Double(photoConcurrency)
+        secondsPerVideoSecond = measuredVideo ?? Self.videoPrior(settings)
+        isMeasured = stats.photosConverted > 0 || stats.videoSecondsEncoded > 0
+    }
+
+    /// Rough encode cost before anything has been measured (Apple silicon, 30 fps source).
+    private static func videoPrior(_ s: EncodeSettings) -> Double {
+        let base = s.hardware ? 0.12 : (s.codec == .hevc ? 0.9 : 0.35)
+        let scale = [Resolution.hd720: 0.5, .hd1080: 1.0, .uhd4k: 3.0][s.resolution]!
+        return base * scale
+    }
+
+    func cost(of job: MediaJob) -> Double {
+        switch job.kind {
+        case .photo: secondsPerPhoto
+        case .video: job.videoSeconds * secondsPerVideoSecond
+        }
+    }
+
+    func remaining(of job: MediaJob) -> Double {
+        switch job.kind {
+        case .photo:
+            return secondsPerPhoto / 2
+        case .video:
+            let left = (1 - job.progress) * job.videoSeconds
+            // ffmpeg's own speed for this file beats the batch average.
+            return job.speed > 0 && job.hasDeterminateProgress ? left / job.speed : left * secondsPerVideoSecond
+        }
     }
 }

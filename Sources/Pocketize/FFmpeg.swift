@@ -175,13 +175,14 @@ struct FFmpegTools {
         let stdout = Pipe()
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
+        // Registered before launch, so a fast exit can't remove it before it's added.
+        ChildProcesses.shared.add(process)
+        defer { ChildProcesses.shared.remove(process) }
         do {
             try process.run()
         } catch {
             return Data()
         }
-        ChildProcesses.shared.add(process)
-        defer { ChildProcesses.shared.remove(process) }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak process] in
             if let process, process.isRunning { process.terminate() }
         }
@@ -262,8 +263,13 @@ final class EncodeProcess {
             do {
                 try lock.withLock {
                     if cancelled { throw CancellationError() }
-                    try process.run()
                     ChildProcesses.shared.add(process)
+                    do {
+                        try process.run()
+                    } catch {
+                        ChildProcesses.shared.remove(process)
+                        throw error
+                    }
                 }
             } catch {
                 process.terminationHandler = nil

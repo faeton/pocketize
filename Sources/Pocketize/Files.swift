@@ -26,10 +26,66 @@ enum MediaKind: CaseIterable {
     }
 }
 
+/// Directory listings and output checks, cached for one scan.
+final class ScanContext {
+    let settings: EncodeSettings
+    private var listings: [String: [String]] = [:]
+    private var originalCounts: [String: Int] = [:]
+
+    init(settings: EncodeSettings) {
+        self.settings = settings
+    }
+
+    /// Visible entry names in `dir`.
+    func names(in dir: URL) -> [String] {
+        let key = dir.standardizedFileURL.path
+        if let cached = listings[key] { return cached }
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: key)) ?? []).filter { !$0.hasPrefix(".") }
+        listings[key] = names
+        return names
+    }
+
+    /// True for files this app produced, so re-running on a folder doesn't re-encode outputs.
+    /// Tagged files always count. An untagged file counts only if its name looks like an
+    /// output *and* the original it names sits next to it (or one level up, for the
+    /// subfolder), so your own `trip_iphone.mp4` is still picked up.
+    func isOutput(_ url: URL) -> Bool {
+        if Provenance.read(url) != nil { return true }
+        guard let stem = settings.legacyOutputStem(url)?.lowercased(), !stem.isEmpty else { return false }
+        let dir = url.deletingLastPathComponent()
+        var dirs = [dir]
+        if dir.lastPathComponent == settings.subfolderName { dirs.append(dir.deletingLastPathComponent()) }
+        let own = url.lastPathComponent
+        return dirs.contains { d in
+            names(in: d).contains { name in
+                name != own
+                    && MediaKind(url: URL(fileURLWithPath: name)) != nil
+                    && (name as NSString).deletingPathExtension.lowercased() == stem
+            }
+        }
+    }
+
+    /// Photos and videos in `dir` that aren't outputs; drives Automatic placement.
+    func originalCount(in dir: URL) -> Int {
+        let key = dir.standardizedFileURL.path
+        if let cached = originalCounts[key] { return cached }
+        let count = names(in: dir).reduce(0) { sum, name in
+            let url = dir.appendingPathComponent(name)
+            return MediaScanner.isMedia(url) && !isOutput(url) ? sum + 1 : sum
+        }
+        originalCounts[key] = count
+        return count
+    }
+
+    func usesSubfolder(for src: URL) -> Bool {
+        settings.usesSubfolder(for: src) { originalCount(in: $0) }
+    }
+}
+
 enum MediaScanner {
     /// Expands dropped/selected items into media files. Folders are searched
     /// recursively, skipping this app's own output folders and files.
-    static func media(from urls: [URL], settings: EncodeSettings) -> [URL] {
+    static func media(from urls: [URL], context: ScanContext) -> [URL] {
         var result: [URL] = []
         let fm = FileManager.default
         for url in urls {
@@ -38,7 +94,7 @@ enum MediaScanner {
             guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
 
             if !isDir.boolValue {
-                if isMedia(url), !settings.isOutput(url) { result.append(url) }
+                if isMedia(url), !context.isOutput(url) { result.append(url) }
                 continue
             }
 
@@ -52,10 +108,10 @@ enum MediaScanner {
             for case let file as URL in walker {
                 let isDirectory = (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                 if isDirectory {
-                    if file.lastPathComponent == settings.subfolderName { walker.skipDescendants() }
+                    if file.lastPathComponent == context.settings.subfolderName { walker.skipDescendants() }
                     continue
                 }
-                if isMedia(file), !settings.isOutput(file) { found.append(file.standardizedFileURL) }
+                if isMedia(file), !context.isOutput(file) { found.append(file.standardizedFileURL) }
             }
             result += found.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
         }
@@ -91,6 +147,8 @@ enum FileMeta {
 enum Thumbnails {
     @MainActor
     static func load(for job: MediaJob) {
+        guard !job.thumbnailRequested else { return }
+        job.thumbnailRequested = true
         let request = QLThumbnailGenerator.Request(
             fileAt: job.src,
             size: CGSize(width: 128, height: 80),

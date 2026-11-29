@@ -74,12 +74,13 @@ enum PhotoSize: String, CaseIterable, Identifiable {
 }
 
 enum OutputMode: String, CaseIterable, Identifiable {
-    case subfolder, sameFolder
+    case automatic, subfolder, sameFolder
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
+        case .automatic: "Automatic"
         case .subfolder: "In a subfolder"
         case .sameFolder: "Next to the original"
         }
@@ -102,14 +103,20 @@ enum SettingsKey {
 struct EncodeSettings: Equatable {
     static let defaultSubfolder = "+iphone"
     static let defaultSuffix = "_iphone"
+    /// In Automatic mode, a folder with at least this many photos and videos gets a subfolder.
+    static let automaticSubfolderThreshold = 5
 
+    // Defaults: HEVC plays on every iPhone since the 7 and is ~40% smaller; the Apple
+    // media engine encodes it several times faster than x265. 2048 px is plenty for a
+    // phone screen and keeps photos well under 1 MB.
     var resolution: Resolution = .hd1080
-    var codec: Codec = .h264
+    var codec: Codec = .hevc
     var quality: Quality = .balanced
-    var hardware = false
-    var photoSize: PhotoSize = .px4032
-    var outputMode: OutputMode = .subfolder
+    var hardware = FFmpegTools.isAppleSilicon
+    var photoSize: PhotoSize = .px2048
+    var outputMode: OutputMode = .automatic
     var subfolderName = EncodeSettings.defaultSubfolder
+    /// As typed; may be empty, which only applies inside the subfolder (see `suffix(inSubfolder:)`).
     var suffix = EncodeSettings.defaultSuffix
 
     static var current: EncodeSettings {
@@ -120,10 +127,9 @@ struct EncodeSettings: Equatable {
         if let v = d.string(forKey: SettingsKey.quality).flatMap(Quality.init) { s.quality = v }
         if let v = d.string(forKey: SettingsKey.photoSize).flatMap(PhotoSize.init) { s.photoSize = v }
         if let v = d.string(forKey: SettingsKey.outputMode).flatMap(OutputMode.init) { s.outputMode = v }
-        s.hardware = d.bool(forKey: SettingsKey.hardware)
+        if let v = d.object(forKey: SettingsKey.hardware) as? Bool { s.hardware = v }
         if let v = sanitizedName(d.string(forKey: SettingsKey.subfolderName)) { s.subfolderName = v }
-        // An empty suffix would make the output overwrite (or collide with) the original.
-        if let v = sanitizedName(d.string(forKey: SettingsKey.suffix)) { s.suffix = v }
+        if let raw = d.string(forKey: SettingsKey.suffix) { s.suffix = sanitizedName(raw) ?? "" }
         return s
     }
 
@@ -139,25 +145,51 @@ struct EncodeSettings: Equatable {
         return trimmed.isEmpty || trimmed == "." || trimmed == ".." ? nil : trimmed
     }
 
-    func outputURL(for src: URL, kind: MediaKind) -> URL {
-        var dir = src.deletingLastPathComponent()
-        if outputMode == .subfolder {
-            dir.appendPathComponent(subfolderName, isDirectory: true)
-        }
-        return dir.appendingPathComponent(src.deletingPathExtension().lastPathComponent + suffix + "." + kind.outputExtension)
+    /// The suffix actually used. Inside the subfolder it may be empty (`+iphone/GX010042.mp4`);
+    /// next to the original it never is, or `clip.mp4` would be converted onto its own name.
+    func suffix(inSubfolder: Bool) -> String {
+        inSubfolder || !suffix.isEmpty ? suffix : Self.defaultSuffix
     }
 
-    /// True for files this app produced, so re-running on a folder doesn't re-encode outputs.
-    /// Tagged files always count; the name check catches outputs from older versions.
-    func isOutput(_ url: URL) -> Bool {
-        if Provenance.read(url) != nil { return true }
-        guard MediaKind.allCases.map(\.outputExtension).contains(url.pathExtension.lowercased()) else { return false }
-        let stem = url.deletingPathExtension().lastPathComponent.lowercased()
-        let suffix = suffix.lowercased()
-        // Also matches the "-2", "-3"… names used to avoid collisions.
-        return stem.hasSuffix(suffix) || stem.range(of: suffix + "-", options: .backwards).map {
-            stem[$0.upperBound...].allSatisfy(\.isNumber)
-        } ?? false
+    /// Whether `src`'s output goes into the subfolder. In Automatic mode that depends on
+    /// how many originals its folder holds, not on how many were selected, so re-running
+    /// one file from a big folder still finds the copy in the subfolder.
+    func usesSubfolder(for src: URL, originalsInFolder: (URL) -> Int) -> Bool {
+        switch outputMode {
+        case .subfolder: true
+        case .sameFolder: false
+        case .automatic: originalsInFolder(src.deletingLastPathComponent()) >= Self.automaticSubfolderThreshold
+        }
+    }
+
+    func outputURL(for src: URL, kind: MediaKind, inSubfolder: Bool) -> URL {
+        var dir = src.deletingLastPathComponent()
+        if inSubfolder {
+            dir.appendPathComponent(subfolderName, isDirectory: true)
+        }
+        return dir.appendingPathComponent(src.deletingPathExtension().lastPathComponent + suffix(inSubfolder: inSubfolder) + "." + kind.outputExtension)
+    }
+
+    /// Whether an untagged file's name looks like an output (`x_iphone.mp4`, `x_iphone-2.mp4`),
+    /// and if so, the original's name stem it points to. Only outputs of versions before
+    /// provenance tags lack a tag, and those always had a suffix.
+    func legacyOutputStem(_ url: URL) -> String? {
+        guard MediaKind.allCases.map(\.outputExtension).contains(url.pathExtension.lowercased()) else { return nil }
+        let stem = url.deletingPathExtension().lastPathComponent
+        let suffix = suffix(inSubfolder: false)
+        // Ranges on the original string, so case folding can't shift the cut.
+        if let range = stem.range(of: suffix, options: [.caseInsensitive, .backwards, .anchored]) {
+            return String(stem[..<range.lowerBound])
+        }
+        // The "-2", "-3"… names used to avoid collisions.
+        if let dash = stem.lastIndex(of: "-"),
+           !stem[stem.index(after: dash)...].isEmpty,
+           stem[stem.index(after: dash)...].allSatisfy(\.isASCII),
+           stem[stem.index(after: dash)...].allSatisfy(\.isNumber),
+           let range = stem[..<dash].range(of: suffix, options: [.caseInsensitive, .backwards, .anchored]) {
+            return String(stem[..<range.lowerBound])
+        }
+        return nil
     }
 
     /// Identifies the settings that affect a given output, stored in its provenance

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Marks files Pocketize wrote, so it only ever reuses or replaces its own outputs.
@@ -12,13 +13,34 @@ struct Provenance: Codable, Equatable {
     let sourceSize: Int64
     let sourceModified: Double
     let settings: String
+    /// Hash of the original's first and last 64 KB. Lets a copy be matched to its
+    /// original after the folder moves; nil in tags from before it was added.
+    let sourceDigest: String?
 
+    /// Reads the original (size, date, 128 KB for the digest): call off the main thread.
     init(source: URL, settings: String) {
         let values = try? source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         self.source = source.resolvingSymlinksInPath().path
         sourceSize = Int64(values?.fileSize ?? 0)
         sourceModified = values?.contentModificationDate?.timeIntervalSince1970.rounded() ?? 0
         self.settings = settings
+        sourceDigest = Self.digest(of: source)
+    }
+
+    private static func digest(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let chunk = 65_536
+        guard let head = try? handle.read(upToCount: chunk),
+              let end = try? handle.seekToEnd()
+        else { return nil }
+        var hasher = SHA256()
+        hasher.update(data: head)
+        if end > UInt64(chunk) {
+            try? handle.seek(toOffset: max(UInt64(chunk), end - UInt64(chunk)))
+            if let tail = try? handle.read(upToCount: chunk) { hasher.update(data: tail) }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     static func read(_ url: URL) -> Provenance? {
@@ -32,6 +54,26 @@ struct Provenance: Codable, Equatable {
         return try? JSONDecoder().decode(Provenance.self, from: data)
     }
 
+    /// Same original: the same path, or (after the folder was moved or copied, xattrs
+    /// and all) a file with the same name, size, date and content digest.
+    func isSameSource(as other: Provenance) -> Bool {
+        if source == other.source { return true }
+        guard let digest = sourceDigest, digest == other.sourceDigest else { return false }
+        return sourceSize > 0
+            && sourceSize == other.sourceSize
+            && sourceModified == other.sourceModified
+            && (source as NSString).lastPathComponent == (other.source as NSString).lastPathComponent
+    }
+
+    /// An up-to-date output of this original made with these settings.
+    func isCurrent(for wanted: Provenance) -> Bool {
+        isSameSource(as: wanted)
+            && sourceSize == wanted.sourceSize
+            && sourceModified == wanted.sourceModified
+            && settings == wanted.settings
+            && (sourceDigest == nil || wanted.sourceDigest == nil || sourceDigest == wanted.sourceDigest)
+    }
+
     func write(to url: URL) {
         guard let data = try? JSONEncoder().encode(self) else { return }
         _ = data.withUnsafeBytes {
@@ -43,53 +85,80 @@ struct Provenance: Codable, Equatable {
 /// Picks where a job's output goes without ever clobbering a file Pocketize doesn't own.
 enum Destination {
     enum Decision {
-        /// A matching, up-to-date output already exists.
-        case reuse(URL)
+        /// A matching, up-to-date output already exists. `retag`: its tag should be
+        /// (re)written, applied by the caller once the name is reserved.
+        case reuse(URL, retag: Bool)
         /// Write here; `replacing` is true only when the existing file is our own stale output.
         case write(URL, replacing: Bool)
         case none(String)
     }
 
     /// - Parameters:
-    ///   - reserved: lowercased paths already claimed by other jobs this session
-    ///     (lowercased because APFS is usually case-insensitive).
+    ///   - alternates: where an output of this source may also already be (the other
+    ///     placement, after a settings change or an Automatic decision that flipped).
+    ///     Only an up-to-date copy there is reused; nothing is written there.
+    ///   - reserved: lowercased paths claimed this session (APFS is usually
+    ///     case-insensitive), mapped to the source that claimed them.
     ///   - adoptLegacy: whether an untagged file at the preferred path may be treated
     ///     as an output of an older Pocketize version. Only used for the dedicated
-    ///     output subfolder, and only with the exact expected name.
+    ///     output subfolder with a non-empty suffix (older versions always had one),
+    ///     and only with the exact expected name.
     ///   - legacyIsUsable: validates such a file (non-empty, kept its audio, …).
     static func resolve(
-        source: URL,
         preferred: URL,
+        alternates: [URL],
         provenance: Provenance,
-        reserved: Set<String>,
+        reserved: [String: String],
         adoptLegacy: Bool,
         legacyIsUsable: (URL) -> Bool
     ) -> Decision {
-        let dir = preferred.deletingLastPathComponent()
-        let stem = preferred.deletingPathExtension().lastPathComponent
-        let ext = preferred.pathExtension
-        let exactNames = Set((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
-
-        for n in 1...99 {
-            let name = n == 1 ? "\(stem).\(ext)" : "\(stem)-\(n).\(ext)"
-            let candidate = dir.appendingPathComponent(name)
-            if reserved.contains(candidate.path.lowercased()) { continue }
-
+        func names(for url: URL) -> [URL] {
+            let dir = url.deletingLastPathComponent()
+            let stem = url.deletingPathExtension().lastPathComponent
+            let ext = url.pathExtension
+            return (1...99).map { dir.appendingPathComponent($0 == 1 ? "\(stem).\(ext)" : "\(stem)-\(Int($0)).\(ext)") }
+        }
+        func claimedByOther(_ url: URL) -> Bool {
+            reserved[url.path.lowercased()].map { $0 != provenance.source } ?? false
+        }
+        func isRegularFile(_ url: URL) -> Bool? {
             var info = stat()
-            guard lstat(candidate.path, &info) == 0 else {
+            guard lstat(url.path, &info) == 0 else { return nil }
+            return info.st_mode & S_IFMT == S_IFREG
+        }
+        /// Reuses an up-to-date tagged copy, re-pointing its tag if the original moved.
+        /// Nothing is written here: resolving runs in parallel, so the caller applies it.
+        func reuse(_ url: URL, _ existing: Provenance) -> Decision {
+            .reuse(url, retag: existing != provenance)
+        }
+
+        for alternate in alternates {
+            let present = Set(((try? FileManager.default.contentsOfDirectory(atPath: alternate.deletingLastPathComponent().path)) ?? []).map { $0.lowercased() })
+            guard !present.isEmpty else { continue }
+            // Every numbered name, not just up to the first gap: `-2` may outlive the first.
+            for candidate in names(for: alternate) where present.contains(candidate.lastPathComponent.lowercased()) {
+                guard isRegularFile(candidate) == true, !claimedByOther(candidate),
+                      let existing = Provenance.read(candidate) else { continue }
+                if existing.isCurrent(for: provenance) { return reuse(candidate, existing) }
+            }
+        }
+
+        let exactNames = Set((try? FileManager.default.contentsOfDirectory(atPath: preferred.deletingLastPathComponent().path)) ?? [])
+        for (i, candidate) in names(for: preferred).enumerated() {
+            if claimedByOther(candidate) { continue }
+            guard let regular = isRegularFile(candidate) else {
                 return .write(candidate, replacing: false)
             }
             // Never follow or replace symlinks, folders or special files.
-            guard info.st_mode & S_IFMT == S_IFREG else { continue }
+            guard regular else { continue }
 
             if let existing = Provenance.read(candidate) {
-                guard existing.source == provenance.source else { continue }
-                return existing == provenance ? .reuse(candidate) : .write(candidate, replacing: true)
+                guard existing.isSameSource(as: provenance) else { continue }
+                return existing.isCurrent(for: provenance) ? reuse(candidate, existing) : .write(candidate, replacing: true)
             }
 
-            if n == 1, adoptLegacy, exactNames.contains(name), legacyIsUsable(candidate) {
-                provenance.write(to: candidate)
-                return .reuse(candidate)
+            if i == 0, adoptLegacy, exactNames.contains(candidate.lastPathComponent), legacyIsUsable(candidate) {
+                return .reuse(candidate, retag: true)
             }
         }
         return .none("No free output name next to \(preferred.lastPathComponent)")
@@ -108,7 +177,7 @@ enum Destination {
         let fm = FileManager.default
         provenance.write(to: partial)
         if replacing {
-            guard Provenance.read(output)?.source == provenance.source else {
+            guard Provenance.read(output)?.isSameSource(as: provenance) == true else {
                 throw CocoaError(.fileWriteFileExists, userInfo: [NSLocalizedDescriptionKey: "\(output.lastPathComponent) changed while converting"])
             }
             _ = try fm.replaceItemAt(output, withItemAt: partial)
