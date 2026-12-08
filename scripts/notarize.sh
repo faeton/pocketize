@@ -35,6 +35,12 @@ fi
 CODEDIR=$(print -r -- "$SIGNATURE" | sed -n '/^CodeDirectory /{p;q;}')
 [[ "$CODEDIR" == *" flags="*"(runtime"* || "$CODEDIR" == *" flags="*",runtime"* ]] || { echo "Hardened runtime is off." >&2; exit 1; }
 [[ "$SIGNATURE" == *$'\n'Timestamp=* ]] || { echo "Signature has no secure timestamp." >&2; exit 1; }
+# Without APPLE_TEAM_ID, expect the team named in the identity a release would
+# sign with, as build-app.sh --release does.
+if [[ -z "${APPLE_TEAM_ID:-}" ]]; then
+  EXPECTED_ID=$(resolve_sign_identity)
+  APPLE_TEAM_ID=$(identity_team "$EXPECTED_ID")
+fi
 check_team "$APP"
 
 ditto -c -k --keepParent "$APP" "$SUBMIT_ZIP"

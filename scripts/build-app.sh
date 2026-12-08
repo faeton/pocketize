@@ -20,6 +20,8 @@ done
 # Resolve before the slow build, so a missing or ambiguous identity fails fast.
 IDENTITY=-
 if (( RELEASE )); then
+  # A release must be exactly a commit, so it can be published from that commit.
+  [[ -z "$(git status --porcelain)" ]] || { echo "Commit or stash your changes before a release build." >&2; exit 1; }
   source scripts/release-config.zsh
   load_mac_release_env
   IDENTITY=$(resolve_sign_identity)
@@ -47,6 +49,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/Pocketize" "$APP/Contents/MacOS/Pocketize"
 cp -R "extras/Optimize for iPhone.workflow" "$APP/Contents/Resources/"
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" Resources/Info.plist > "$APP/Contents/Info.plist"
+# The commit it was built from, so `make publish` can tell a stale zip from HEAD.
+COMMIT=$(git rev-parse HEAD 2>/dev/null || true)
+[[ -z "$COMMIT" ]] || /usr/bin/plutil -insert PocketizeCommit -string "$COMMIT" "$APP/Contents/Info.plist"
 
 # App icon from the 1024px master (re-render it with scripts/make-icon.swift).
 ICONSET=$(mktemp -d)/AppIcon.iconset

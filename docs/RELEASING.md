@@ -69,8 +69,10 @@ sign ad hoc.
    make release SIGN_IDENTITY=<sha1> NOTARY_PROFILE=notary   # or explicitly
    ```
 
-   This builds a universal binary, signs it with the hardened runtime and a secure
-   timestamp, checks the team, submits it to the notary service, staples the
+   It refuses to run with uncommitted changes, so the build is exactly a commit
+   (recorded in the app's `Info.plist` as `PocketizeCommit`). It builds a
+   universal binary, signs it with the hardened runtime and a secure timestamp,
+   checks the team, submits it to the notary service, staples the
    ticket and checks it with `spctl`. The result is `build/Pocketize-<version>.zip`.
 
 3. Push the commit, then publish:
@@ -81,11 +83,13 @@ sign ad hoc.
    ```
 
    `make publish` (`scripts/publish.sh`) checks before anything becomes public:
-   the tree is clean and pushed, tag `v<VERSION>` is new or already on HEAD, no
-   release of that tag exists yet, and the app inside
-   `build/Pocketize-<version>.zip` has this version, is notarized and stapled,
-   and passes Gatekeeper. Then it tags, pushes the tag and runs
-   `gh release create` with that zip.
+   `gh` is logged in; you are on a branch, with a clean tree that matches
+   origin; tag `v<VERSION>` is new or already on HEAD, both locally and on
+   origin; no release of that tag exists yet; and the app inside
+   `build/Pocketize-<version>.zip` has this version, was built from HEAD, is
+   notarized and stapled, and passes Gatekeeper. Then it tags, pushes the tag
+   and runs `gh release create` with that zip. If you commit again after
+   `make release`, run `make release` again.
 
 If notarization is rejected, `scripts/notarize.sh` prints Apple's log. The usual
 causes are a missing hardened runtime, a missing timestamp or an ad-hoc
