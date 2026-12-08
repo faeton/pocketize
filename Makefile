@@ -2,7 +2,7 @@ APP        := build/Pocketize.app
 INSTALL_DIR ?= $(HOME)/Applications
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
-.PHONY: app universal install uninstall run zip release icon clean quick-action
+.PHONY: app universal install uninstall run zip release publish icon clean quick-action
 
 app:
 	scripts/build-app.sh
@@ -26,14 +26,21 @@ run: app
 	open $(APP)
 
 zip: universal
-	cd build && ditto -c -k --keepParent Pocketize.app Pocketize-$$(cat ../VERSION).zip
+	cd build && ditto -c -k --keepParent Pocketize.app Pocketize-$$(cat ../VERSION)-adhoc.zip
 
-# Signed + notarized + stapled universal build, e.g.
-#   make release SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" NOTARY_PROFILE=pocketize
+# Developer ID signed, notarized and stapled universal build. Settings come from
+# the environment or make's command line, else ~/.config/mac-release/env; see
+# docs/RELEASING.md. Plain `make app` stays ad-hoc signed.
+#   make release
+#   make release SIGN_IDENTITY=<sha1 or name> NOTARY_PROFILE=<profile>
 release:
-	@test -n "$(SIGN_IDENTITY)" || (echo "Set SIGN_IDENTITY to your Developer ID Application identity" && exit 1)
-	SIGN_IDENTITY="$(SIGN_IDENTITY)" scripts/build-app.sh --universal
-	NOTARY_PROFILE="$(NOTARY_PROFILE)" scripts/notarize.sh
+	scripts/build-app.sh --universal --release
+	scripts/notarize.sh
+
+# Tag v<VERSION> and publish the notarized zip from `make release` on GitHub,
+# after checking the tree, the tag and the zip.
+publish:
+	scripts/publish.sh
 
 icon:
 	swift scripts/make-icon.swift Resources/AppIcon.png

@@ -1,10 +1,34 @@
 #!/bin/zsh
-# Builds build/Pocketize.app. Pass --universal for an arm64 + x86_64 binary.
+# Builds build/Pocketize.app, ad-hoc signed.
+#   --universal  arm64 + x86_64 binary
+#   --release    sign with a Developer ID instead: the identity comes from
+#                SIGN_IDENTITY, CODESIGN_IDENTITY or APPLE_TEAM_ID, which may be
+#                set in ~/.config/mac-release/env (see scripts/release-config.zsh)
 set -euo pipefail
 cd "${0:A:h}/.."
 
 UNIVERSAL=0
-[[ "${1:-}" == "--universal" ]] && UNIVERSAL=1
+RELEASE=0
+for arg in "$@"; do
+  case "$arg" in
+    --universal) UNIVERSAL=1 ;;
+    --release) RELEASE=1 ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+# Resolve before the slow build, so a missing or ambiguous identity fails fast.
+IDENTITY=-
+if (( RELEASE )); then
+  source scripts/release-config.zsh
+  load_mac_release_env
+  IDENTITY=$(resolve_sign_identity)
+  # Without APPLE_TEAM_ID, still check the team that the identity's name gives.
+  [[ -n "${APPLE_TEAM_ID:-}" ]] || APPLE_TEAM_ID=$(identity_team "$IDENTITY")
+  echo "Signing with $IDENTITY (team ${APPLE_TEAM_ID:-unknown})"
+elif [[ -n "${SIGN_IDENTITY:-}" ]]; then
+  echo "Note: SIGN_IDENTITY is ignored without --release; this build is ad-hoc signed." >&2
+fi
 
 VERSION=$(cat VERSION)
 BUILD=$(git rev-list --count HEAD 2>/dev/null || echo 1)
@@ -34,12 +58,11 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "${ICONSET:h}"
 
-# Ad-hoc signature by default. For distribution set SIGN_IDENTITY to a
-# "Developer ID Application: …" identity; notarization needs the hardened
-# runtime (--options runtime) and a secure timestamp.
-IDENTITY="${SIGN_IDENTITY:--}"
+# Ad-hoc signature unless --release. Notarization needs the hardened runtime
+# (--options runtime) and a secure timestamp.
 SIGN_ARGS=(--force --options runtime --entitlements Resources/Pocketize.entitlements --sign "$IDENTITY")
 [[ "$IDENTITY" != "-" ]] && SIGN_ARGS+=(--timestamp)
 codesign "${SIGN_ARGS[@]}" "$APP"
 codesign --verify --strict --verbose=1 "$APP"
+if (( RELEASE )); then check_team "$APP"; fi
 echo "Built $APP ($VERSION build $BUILD)"

@@ -1,38 +1,41 @@
 #!/bin/zsh
 # Notarizes and staples build/Pocketize.app, then writes build/Pocketize-<version>.zip.
 #
-# The app must already be signed with a Developer ID (make app SIGN_IDENTITY=…).
-# Credentials, either:
-#   NOTARY_PROFILE=<name>   a keychain profile made once with
-#                           `xcrun notarytool store-credentials <name>`
-# or an App Store Connect API key (what CI uses):
-#   NOTARY_KEY=<path to AuthKey_XXXX.p8> NOTARY_KEY_ID=<key id> NOTARY_ISSUER=<issuer uuid>
+# The app must already be Developer ID signed (scripts/build-app.sh --release).
+# Credentials: a notarytool keychain profile, made once with
+# `xcrun notarytool store-credentials <name>`. Its name comes from NOTARY_PROFILE
+# in the environment, else from ~/.config/mac-release/env.
 set -euo pipefail
 cd "${0:A:h}/.."
+source scripts/release-config.zsh
+load_mac_release_env
 
 APP=build/Pocketize.app
 VERSION=$(cat VERSION)
 ZIP=build/Pocketize-$VERSION.zip
 SUBMIT_ZIP=build/Pocketize-notarize.zip
 
-if [[ -n "${NOTARY_PROFILE:-}" ]]; then
-  AUTH=(--keychain-profile "$NOTARY_PROFILE")
-elif [[ -n "${NOTARY_KEY:-}" && -n "${NOTARY_KEY_ID:-}" && -n "${NOTARY_ISSUER:-}" ]]; then
-  AUTH=(--key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER")
-else
-  echo "Set NOTARY_PROFILE, or NOTARY_KEY + NOTARY_KEY_ID + NOTARY_ISSUER." >&2
+if [[ -z "${NOTARY_PROFILE:-}" ]]; then
+  echo "Set NOTARY_PROFILE to a notarytool keychain profile, or add it to ~/.config/mac-release/env (docs/RELEASING.md)." >&2
   exit 1
 fi
+AUTH=(--keychain-profile "$NOTARY_PROFILE")
+echo "Notary credentials: keychain profile $NOTARY_PROFILE"
 
 # Fail early on the usual rejection reasons.
 codesign --verify --strict --deep "$APP"
-AUTHORITY=$(codesign -dvv "$APP" 2>&1 | grep -m1 '^Authority=' || true)
+# Read the signature once: grep -q on a pipe can stop reading early, and under
+# pipefail the SIGPIPE that codesign then gets fails the check.
+SIGNATURE=$(codesign -dvv "$APP" 2>&1)
+AUTHORITY=$(print -r -- "$SIGNATURE" | sed -n '/^Authority=/{p;q;}')
 if [[ "$AUTHORITY" != *"Developer ID Application"* ]]; then
-  echo "App isn't signed with a Developer ID ($AUTHORITY). Build with SIGN_IDENTITY set." >&2
+  echo "App isn't signed with a Developer ID ($AUTHORITY). Build with scripts/build-app.sh --release." >&2
   exit 1
 fi
-codesign -dvv "$APP" 2>&1 | grep -q 'flags=.*runtime' || { echo "Hardened runtime is off." >&2; exit 1; }
-codesign -dvv "$APP" 2>&1 | grep -q '^Timestamp=' || { echo "Signature has no secure timestamp." >&2; exit 1; }
+CODEDIR=$(print -r -- "$SIGNATURE" | sed -n '/^CodeDirectory /{p;q;}')
+[[ "$CODEDIR" == *" flags="*"(runtime"* || "$CODEDIR" == *" flags="*",runtime"* ]] || { echo "Hardened runtime is off." >&2; exit 1; }
+[[ "$SIGNATURE" == *$'\n'Timestamp=* ]] || { echo "Signature has no secure timestamp." >&2; exit 1; }
+check_team "$APP"
 
 ditto -c -k --keepParent "$APP" "$SUBMIT_ZIP"
 echo "Submitting to Apple notary service (usually 1–5 minutes)…"

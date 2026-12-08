@@ -180,7 +180,7 @@ tags, picking the output name), `Files.swift` (scanning, Automatic placement), `
 
 ## Releasing
 
-Signed, notarized builds are made with `make release` or by pushing a `v*` tag. See [docs/RELEASING.md](docs/RELEASING.md).
+Signed, notarized builds are made locally with `make release` and published with `make publish`, which checks the zip before creating the GitHub release; CI only builds and checks. See [docs/RELEASING.md](docs/RELEASING.md).
 
 ## License
 

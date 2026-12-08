@@ -1,5 +1,9 @@
 name: Build
 
+# CI only checks that the app builds, ad-hoc signed. Releases are signed,
+# notarized and published locally (docs/RELEASING.md); no signing material is
+# kept in GitHub.
+
 on:
   push:
     branches: [main]
@@ -7,69 +11,41 @@ on:
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: macos-15
-    env:
-      # All optional. Without them CI still builds an ad-hoc signed app.
-      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
-      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-      NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
-      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-      NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Import Developer ID certificate
-        if: env.MACOS_CERT_P12 != ''
-        run: |
-          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
-          KEYCHAIN_PASSWORD=$(uuidgen)
-          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-          rm "$RUNNER_TEMP/cert.p12"
-          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -m1 "Developer ID Application" | sed -E 's/.*"(.*)"/\1/')
-          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-
-      - name: Build universal app
-        run: scripts/build-app.sh --universal
-
-      - name: Notarize
-        if: startsWith(github.ref, 'refs/tags/v') && env.SIGN_IDENTITY != '' && env.NOTARY_KEY_P8 != ''
-        run: |
-          echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
-          NOTARY_KEY="$RUNNER_TEMP/AuthKey.p8" scripts/notarize.sh
-          rm "$RUNNER_TEMP/AuthKey.p8"
-
-      # Never publish a release that would trip Gatekeeper.
-      - name: Require notarization for releases
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          xcrun stapler validate build/Pocketize.app || {
-            echo "::error::Release builds must be Developer ID signed and notarized. Add the signing secrets (docs/RELEASING.md) or release locally with make release."
-            exit 1
-          }
-
-      - name: Zip (unnotarized)
-        if: hashFiles('build/Pocketize-*.zip') == ''
-        run: ditto -c -k --keepParent build/Pocketize.app "build/Pocketize-$(cat VERSION).zip"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Pocketize
-          path: build/Pocketize-*.zip
-
-      - name: Publish release
+      - name: Check tag matches VERSION
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" build/Pocketize-*.zip --generate-notes
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$TAG" != "v$(cat VERSION)" ]]; then
+            echo "::error::Tag $TAG doesn't match VERSION ($(cat VERSION))."
+            exit 1
+          fi
+
+      # Tags only get the check above; releases are built locally.
+      - name: Build universal app
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: scripts/build-app.sh --universal
+
+      # For trying a PR or main build. Ad-hoc signed, so it is named as such and
+      # never attached to a release.
+      - name: Zip ad-hoc build
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: ditto -c -k --keepParent build/Pocketize.app "build/Pocketize-$(cat VERSION)-adhoc.zip"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: Pocketize-adhoc
+          path: build/Pocketize-*-adhoc.zip
+          if-no-files-found: error
